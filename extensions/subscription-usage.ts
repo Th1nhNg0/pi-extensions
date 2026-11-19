@@ -21,8 +21,8 @@
  * provider (the default) or just one, bypassing the cooldown guards.
  *
  * Each window also shows a compact countdown (~) until it resets. OpenCode
- * reports `resetsAt` (ISO) per window; Codex reports `reset_at` (epoch s);
- * Antigravity reports `resetTime` (ISO) per bucket. DeepSeek bills on two UTC
+ * reports `resetsAt` (ISO) per window; Codex reports `reset_at` (epoch s).
+ * DeepSeek bills on two UTC
  * peak windows, UTC weekdays only (01:00–04:00 and 06:00–10:00 UTC), rendered in
  * local time, and the DeepSeek API provider additionally shows the account
  * balance from `GET /user/balance`.
@@ -56,12 +56,6 @@ import type { CodexUsageResponse, RateLimitWindowSnapshot } from "./subscription
 export { codexCfg, codexWindowKey, parseCodexUsage };
 export type { CodexUsageResponse, RateLimitWindowSnapshot };
 import { COOLDOWN_MS, MIN_FETCH_GAP_MS, nextDelay } from "./subscription/refresh-schedule.ts";
-import {
-	antigravityCfg,
-	antigravityEndpointCandidates,
-	parseAntigravityQuota,
-} from "./subscription/antigravity-quota.ts";
-import type { AntigravityQuotaSummary } from "./subscription/antigravity-quota.ts";
 import { opencodeCfg } from "./subscription/opencode-usage.ts";
 import { deepseekCfg } from "./subscription/deepseek-usage.ts";
 import { formatBalance } from "./subscription/balance.ts";
@@ -70,15 +64,7 @@ import type {
 	PolledProviderCfg,
 	ProviderCfg,
 } from "./subscription/provider-config.ts";
-export {
-	antigravityCfg,
-	antigravityEndpointCandidates,
-	deepseekCfg,
-	formatBalance,
-	opencodeCfg,
-	parseAntigravityQuota,
-};
-export type { AntigravityQuotaSummary };
+export { deepseekCfg, formatBalance, opencodeCfg };
 import { MissingCredentialError, hasUsageCredential } from "./subscription/credentials.ts";
 export { MissingCredentialError };
 import {
@@ -230,7 +216,6 @@ export const usageProviderCfgs: readonly ProviderCfg[] = [
 	opencodeCfg,
 	openaiCfg,
 	codexCfg,
-	antigravityCfg,
 	deepseekCfg,
 ];
 
@@ -668,9 +653,7 @@ export default function (pi: ExtensionAPI) {
 	/**
 	 * `/usage refresh [all|<provider>|active]` — force a live refetch for every
 	 * usage provider (the default), or just the named/active one, bypassing the
-	 * cooldown and burst guards. Useful when the source API lags (e.g.
-	 * Antigravity quota summary right after a reset) and you want to rule out
-	 * client-side staleness in one keystroke.
+	 * cooldown and burst guards.
 	 */
 	async function handleUsageRefresh(args: string, ctx: UsageCmdCtx): Promise<void> {
 		if (mode === "off") {

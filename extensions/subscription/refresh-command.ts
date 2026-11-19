@@ -15,8 +15,6 @@ const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
 	zen: "opencode-go",
 	codex: "openai-codex",
 	chatgpt: "openai",
-	antigravity: "antigravity",
-	google: "antigravity",
 	deepseek: "deepseek",
 };
 

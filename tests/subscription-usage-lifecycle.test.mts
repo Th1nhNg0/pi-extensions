@@ -7,7 +7,6 @@ import type {
 	ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import subscriptionUsage, {
-	antigravityCfg,
 	codexCfg,
 	deepseekCfg,
 	MissingCredentialError,
@@ -45,9 +44,6 @@ function harness(t: TestContext, mode = "bars") {
 			windows: { rolling: 5 },
 		})),
 		"openai-codex": fetch,
-		antigravity: t.mock.method(antigravityCfg, "fetchUsage", async () => ({
-			windows: { "gemini-5h": 8 },
-		})),
 		deepseek: t.mock.method(deepseekCfg, "fetchUsage", async () => ({
 			windows: { "deepseek-5h": 3 },
 		})),
@@ -104,8 +100,6 @@ function usageCredentials(t: TestContext, auth: Record<string, unknown> = {}) {
 		"OPENAI_CODEX_TOKEN",
 		"CODEX_ACCESS_TOKEN",
 		"CHATGPT_ACCESS_TOKEN",
-		"ANTIGRAVITY_TOKEN",
-		"ANTIGRAVITY_API_KEY",
 	];
 	for (const name of names) {
 		const value = process.env[name];
@@ -268,7 +262,7 @@ test("bare usage hides logged-out providers, including stale cached data", async
 	await h.commands.get("usage")!.handler("", h.ctx);
 	const text = notify.mock.calls.at(-1)!.arguments[0]!;
 	assert.match(text, /openai-codex/);
-	assert.doesNotMatch(text, /deepseek|opencode-go|antigravity/);
+	assert.doesNotMatch(text, /deepseek|opencode-go/);
 	assert.equal(h.fetch.mock.callCount(), 1);
 });
 
@@ -383,10 +377,6 @@ test("/usage shows all logged-in providers", async (t) => {
 	usageCredentials(t, {
 		"openai-codex": { type: "oauth", access: "token" },
 		"opencode-go": { type: "api_key", key: "key" },
-		antigravity: {
-			type: "oauth",
-			access: JSON.stringify({ token: "token", projectId: "aicode-consumers" }),
-		},
 	});
 	await h.event("session_start");
 	assert.ok(h.commands.has("usage"));
@@ -406,7 +396,6 @@ test("/usage shows all logged-in providers", async (t) => {
 	assert.match(last, /• weekly: 34%/);
 	// Configured providers without cached usage still appear.
 	assert.match(last, /opencode-go/);
-	assert.match(last, /antigravity/);
 });
 
 test("/usage works while hidden without fetching", async (t) => {
@@ -455,7 +444,7 @@ test("/usage refresh force-fetches every provider by default", async (t) => {
 	}
 	assert.match(
 		notices.at(-1)!,
-		/Usage refreshed for opencode-go, openai-codex, antigravity, deepseek · no credentials: openai/,
+		/Usage refreshed for opencode-go, openai-codex, deepseek · no credentials: openai/,
 	);
 });
 
@@ -630,24 +619,23 @@ test("concurrent model selections coalesce in-flight fetch without duplicate HTT
 	assert.match(h.statuses.get("openai-codex")!, /25%/);
 });
 
-test("an in-flight quota fetch renders the newly selected model's pool", async (t) => {
+test("an in-flight usage fetch renders for the newly selected model", async (t) => {
 	const h = harness(t);
-	h.ctx.model = { provider: "antigravity", id: "gemini-3-pro" } as typeof h.ctx.model;
+	h.ctx.model = { provider: "opencode-go", id: "kimi-k2" } as typeof h.ctx.model;
 	let finish!: (data: { windows: Record<string, number> }) => void;
-	h.providerFetches.antigravity.mock.mockImplementation(
+	h.providerFetches["opencode-go"].mock.mockImplementation(
 		async () =>
 			new Promise<{ windows: Record<string, number> }>((resolve) => {
 				finish = resolve;
 			}),
 	);
 	await h.event("session_start");
-	h.ctx.model = { provider: "antigravity", id: "claude-sonnet-4-5" } as typeof h.ctx.model;
+	h.ctx.model = { provider: "opencode-go", id: "deepseek-v3" } as typeof h.ctx.model;
 	await h.event("model_select");
-	assert.equal(h.providerFetches.antigravity.mock.callCount(), 1);
-	finish({ windows: { "gemini-5h": 10, "3p-5h": 90 } });
+	assert.equal(h.providerFetches["opencode-go"].mock.callCount(), 1);
+	finish({ windows: { rolling: 90 } });
 	await flush();
-	assert.match(h.statuses.get("antigravity")!, /90%/);
-	assert.doesNotMatch(h.statuses.get("antigravity")!, /10%/);
+	assert.match(h.statuses.get("opencode-go")!, /Peak.*90%/i);
 });
 
 for (const initialMode of ["bars", "off"]) {
