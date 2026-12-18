@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import { asRecord } from "../shared/record-guards.ts";
 import type {
 	ClientOptions,
@@ -60,7 +61,12 @@ export function resolveDiscordTransportMode(
 }
 
 const DISCORD_PIPE_COUNT = 10;
-const RELAY_CONNECT_TIMEOUT_MS = 1_000;
+/**
+ * Starting a Windows program from WSL can take more than a second on a cold
+ * start. A pipe that does not exist fails at once, so a longer wait only
+ * applies to a relay that is actually starting.
+ */
+const RELAY_CONNECT_TIMEOUT_MS = 3_000;
 const MAX_RELAY_PAYLOAD_BYTES = 16 * 1024 * 1024;
 
 function isReadyRpcMessage(message: unknown): boolean {
@@ -87,18 +93,8 @@ export class WslDiscordIpcTransport extends EventEmitter {
 	private incomingBytes = 0;
 	private connected = false;
 	private closing = false;
-
-	/** Compatibility accessor for tests inspecting the buffered incoming stream. */
-	get incoming(): Buffer {
-		if (this.incomingChunks.length === 0) return Buffer.alloc(0);
-		if (this.incomingChunks.length === 1) return this.incomingChunks[0];
-		return Buffer.concat(this.incomingChunks, this.incomingBytes);
-	}
-
-	set incoming(buffer: Buffer) {
-		this.incomingChunks = buffer.length > 0 ? [buffer] : [];
-		this.incomingBytes = buffer.length;
-	}
+	/** Set by close(): a transport is never reused, so a late connect is dropped. */
+	private abandoned = false;
 
 	private resetIncoming(): void {
 		this.incomingChunks = [];
@@ -186,6 +182,7 @@ export class WslDiscordIpcTransport extends EventEmitter {
 
 		let lastError: unknown;
 		for (let pipeId = 0; pipeId < DISCORD_PIPE_COUNT; pipeId += 1) {
+			if (this.abandoned) throw new Error("The Discord relay was closed while connecting");
 			try {
 				await this.connectPipe(pipeId);
 				return;
@@ -244,6 +241,12 @@ export class WslDiscordIpcTransport extends EventEmitter {
 
 			const succeed = (): void => {
 				if (settled) return;
+				// The client gave up (timeout or shutdown) while this pipe was
+				// starting: do not leave an orphan npiperelay.exe running.
+				if (this.abandoned) {
+					fail(new Error("The Discord relay was closed while connecting"));
+					return;
+				}
 				settled = true;
 				ready = true;
 				this.connected = true;
@@ -272,6 +275,17 @@ export class WslDiscordIpcTransport extends EventEmitter {
 				if (!settled) fail(error);
 			};
 
+			// Writing to a relay that has just exited raises EPIPE on stdin. An
+			// unhandled stream error would crash Pi, so end the relay instead; its
+			// close event then reports the disconnect.
+			const onStreamError = (error: Error): void => {
+				if (!settled) {
+					fail(error);
+					return;
+				}
+				relay.kill();
+			};
+
 			const onClose = (code: number | null, signal: NodeJS.Signals | null): void => {
 				if (!ready) {
 					fail(
@@ -290,6 +304,8 @@ export class WslDiscordIpcTransport extends EventEmitter {
 			};
 
 			this.on("message", onMessage);
+			relay.stdin?.on("error", onStreamError);
+			relay.stdout?.on("error", onStreamError);
 			relay.stdout?.on("data", onData);
 			relay.once("spawn", onSpawn);
 			relay.once("error", onError);
@@ -372,11 +388,8 @@ export class WslDiscordIpcTransport extends EventEmitter {
 		}
 	}
 
-	ping(): void {
-		this.writePacket(randomUUID(), 3);
-	}
-
 	async close(): Promise<void> {
+		this.abandoned = true;
 		const relay = this.relay;
 		this.relay = undefined;
 		this.connected = false;
@@ -411,10 +424,89 @@ export class WslDiscordIpcTransport extends EventEmitter {
 	}
 }
 
+/**
+ * The directory the RPC library resolves its Unix socket paths in. It calls
+ * `fs.realpathSync` on it inside an async callback, so a missing directory
+ * (for example a stale XDG_RUNTIME_DIR in tmux after an SSH logout) becomes an
+ * unhandled rejection that would end Pi. Check it before connecting.
+ */
+export function discordIpcDirectoryProblem(
+	env: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): string | undefined {
+	if (platform === "win32") return undefined;
+	const dir = env.XDG_RUNTIME_DIR ?? env.TMPDIR ?? env.TMP ?? env.TEMP ?? `${path.sep}tmp`;
+	try {
+		fs.realpathSync(dir);
+		return undefined;
+	} catch (error) {
+		const code = asRecord(error)?.code;
+		return `Discord IPC directory "${dir}" is unavailable${typeof code === "string" ? ` (${code})` : ""}; check XDG_RUNTIME_DIR / TMPDIR.`;
+	}
+}
+
+/** The parts of the library's Unix/Windows socket transport this module repairs. */
+interface LibraryIpcTransport {
+	socket?: {
+		destroy(): void;
+		once(event: string, listener: () => void): unknown;
+		on(event: string, listener: (...args: unknown[]) => void): unknown;
+	};
+	heartbeatTimer?: ReturnType<typeof setInterval>;
+	timeoutTimer?: ReturnType<typeof setTimeout>;
+	isConnected?: boolean;
+	on(event: string, listener: (...args: unknown[]) => void): unknown;
+	emit(event: string, ...args: unknown[]): boolean;
+	close?(): Promise<void>;
+}
+
+/** Stop the library's ping interval and stale timer and drop its socket. */
+function releaseIpcTransport(transport: LibraryIpcTransport): void {
+	if (transport.heartbeatTimer) clearInterval(transport.heartbeatTimer);
+	if (transport.timeoutTimer) clearTimeout(transport.timeoutTimer);
+	transport.heartbeatTimer = undefined;
+	transport.timeoutTimer = undefined;
+	transport.isConnected = false;
+	const socket = transport.socket;
+	transport.socket = undefined;
+	socket?.destroy();
+}
+
+/**
+ * Work around two gaps in the RPC library's socket transport:
+ * - When Discord quits, the socket closes first and the library's own close
+ *   returns early, so the client never reports a disconnect and its ping
+ *   interval keeps running. Release the transport and report the close.
+ * - The socket has no error listener once connected; an ECONNRESET would be
+ *   an unhandled error event. The close that follows is handled above.
+ * A socket that opens after the client gave up is released at once.
+ */
+function repairIpcTransport(transport: LibraryIpcTransport, isAbandoned: () => boolean): void {
+	transport.on("open", () => {
+		const socket = transport.socket;
+		if (!socket) return;
+		socket.on("error", () => undefined);
+		socket.once("close", () => {
+			// A close the library started itself has already cleared its timers.
+			if (!transport.heartbeatTimer && !transport.timeoutTimer) return;
+			releaseIpcTransport(transport);
+			transport.emit("close", "Closed by Discord");
+		});
+		if (isAbandoned()) {
+			// The library starts its timers right after "open"; release after them.
+			setImmediate(() => releaseIpcTransport(transport));
+		}
+	});
+}
+
 export async function createDiscordPresenceTransport(
 	clientId: string,
 ): Promise<DiscordPresenceTransport> {
 	const transportMode = resolveDiscordTransportMode();
+	if (transportMode === "ipc") {
+		const problem = discordIpcDirectoryProblem();
+		if (problem) throw new Error(problem);
+	}
 	// Lazy-load the Discord RPC stack only when a transport is actually needed
 	// (session_start on the elected publisher). A static import would make Pi
 	// pay the module cost on every startup, even when presence is disabled.
@@ -429,7 +521,10 @@ export async function createDiscordPresenceTransport(
 				}
 			: { clientId };
 	const client = new Client(clientOptions);
+	const libraryTransport = client.transport as unknown as LibraryIpcTransport;
 	const disconnectHandlers = new Set<() => void>();
+	let closed = false;
+	if (transportMode === "ipc") repairIpcTransport(libraryTransport, () => closed);
 
 	client.on("disconnected", () => {
 		for (const handler of disconnectHandlers) handler();
@@ -445,7 +540,14 @@ export async function createDiscordPresenceTransport(
 		clearActivity: async () => {
 			if (client.user) await client.user.clearActivity();
 		},
-		close: () => client.destroy(),
+		close: async () => {
+			closed = true;
+			await client.destroy();
+			// destroy() skips the transport while it is still connecting; end a
+			// pending relay or socket so nothing outlives this client.
+			if (transportMode === "ipc") releaseIpcTransport(libraryTransport);
+			else await libraryTransport.close?.();
+		},
 		onDisconnected: (handler) => {
 			disconnectHandlers.add(handler);
 			return () => disconnectHandlers.delete(handler);

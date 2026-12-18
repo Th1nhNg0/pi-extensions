@@ -627,3 +627,66 @@ test("compact, ageLabel, normalizePrefs, and runReadout handle edge inputs", () 
 		].join("\n"),
 	);
 });
+
+test("a burst of chunks too close together leaves the previous rate and calibration alone", async (t) => {
+	const h = harness(t);
+	await h.fire("session_start", { reason: "startup" });
+	await streamTurn(h, t, { output: 200 });
+	const settled = assertRateOnly(h.text());
+
+	// 800 chars land 2 ms after the opening chunk: 200 tokens over 2 ms would
+	// print about 100k tok/s and teach the estimate a bogus ratio.
+	await beginTurn(h);
+	t.mock.timers.tick(500);
+	await sendDelta(h, 4);
+	t.mock.timers.tick(2);
+	await sendDelta(h, 800);
+	await endTurn(h, { output: 200 });
+	assert.equal(h.text(), settled);
+
+	assert.equal(
+		decodeRate({
+			outputTokens: 200,
+			all: { chars: 804, firstChunkChars: 4, seconds: 0.002 },
+		}),
+		undefined,
+	);
+});
+
+test("an aborted request without the provider hook does not inflate the next TTFT", async (t) => {
+	const h = harness(t);
+	await h.fire("session_start", { reason: "startup" });
+	// No before_provider_request: message_start is the fallback start.
+	await h.fire("message_start", { message: assistant });
+	t.mock.timers.tick(60_000);
+	await endTurn(h, {});
+
+	await h.fire("message_start", { message: assistant });
+	t.mock.timers.tick(500);
+	await sendDelta(h, 4);
+	t.mock.timers.tick(1_000);
+	await sendDelta(h, 800);
+	await endTurn(h, { output: 200 });
+	await h.command("");
+	assert.match(h.lastNotification().text, /• TTFT: 0\.50s/);
+});
+
+test("the readout shows the same estimate the footer showed when the answer was one chunk", async (t) => {
+	const h = harness(t);
+	await h.fire("session_start", { reason: "startup" });
+	await beginTurn(h);
+	t.mock.timers.tick(500);
+	await sendDelta(h, 4, "thinking_delta");
+	t.mock.timers.tick(1_000);
+	await sendDelta(h, 800, "thinking_delta");
+	// The whole answer arrives in a single chunk, so it has no timed window.
+	await sendDelta(h, 40);
+	await endTurn(h, { output: 900, reasoning: 800 });
+	const footer = assertRateOnly(h.text());
+	assert.ok(footer.startsWith("~"));
+
+	await h.command("");
+	const readout = h.lastNotification().text;
+	assert.ok(readout.includes(`• decode: ${footer}`), readout);
+	assert.match(readout, /900 output tok, not timed/);
+});

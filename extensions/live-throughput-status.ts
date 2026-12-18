@@ -62,25 +62,27 @@ const LABEL = "⚡";
 const CHARS_PER_TOKEN = 4;
 const UPDATE_INTERVAL_MS = 200;
 /**
- * A live rate needs a real decode window: the first delta arrives with zero
- * elapsed stream time, and dividing by the sub-millisecond floor would print a
- * six-digit TPS. Until this much stream time has passed, the previous rate (or
- * nothing, in a fresh session) stays on the footer.
+ * A rate needs a real decode window: the first delta arrives with zero elapsed
+ * stream time, and a burst of chunks a few milliseconds apart (a short tool
+ * call, a proxy flushing its buffer) would divide by almost nothing and print
+ * a five-digit TPS. A window shorter than this is untimed, live or settled:
+ * the previous rate (or nothing, in a fresh session) stays on the footer, and
+ * calibration learns nothing from it.
  */
-const MIN_LIVE_RATE_SECONDS = UPDATE_INTERVAL_MS / 1000;
+const MIN_RATE_SECONDS = UPDATE_INTERVAL_MS / 1000;
 const PREFS_FILE = "live-throughput-prefs.json";
 
 export type ThroughputMode = "on" | "off";
 
-export const THROUGHPUT_MODES: readonly ThroughputMode[] = ["on", "off"];
+const THROUGHPUT_MODES: readonly ThroughputMode[] = ["on", "off"];
 
-export interface ThroughputPrefs {
+interface ThroughputPrefs {
 	mode: ThroughputMode;
 }
 
 const DEFAULT_PREFS: ThroughputPrefs = { mode: "on" };
 
-export function normalizeThroughputMode(value: unknown): ThroughputMode | undefined {
+function normalizeThroughputMode(value: unknown): ThroughputMode | undefined {
 	return typeof value === "string" && (THROUGHPUT_MODES as readonly string[]).includes(value)
 		? (value as ThroughputMode)
 		: undefined;
@@ -93,14 +95,14 @@ export function normalizePrefs(raw: unknown): ThroughputPrefs {
 }
 
 /** One table drives the help, the completions, and the unknown-subcommand message. */
-export const THROUGHPUT_SPECS: readonly CommandSpec[] = [
+const THROUGHPUT_SPECS: readonly CommandSpec[] = [
 	{ name: "", description: "detailed readout of the last measurement" },
 	{ name: "toggle", values: THROUGHPUT_MODES, description: "show or hide the footer line" },
 	{ name: "help", description: "show this help" },
 ];
 
 /** Provider usage counts: finite and strictly positive, else undefined. */
-export function positiveNumber(value: unknown): number | undefined {
+function positiveNumber(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
@@ -159,20 +161,23 @@ export function rateStatusText(tokensPerSecond: number, approximate: boolean): s
  * window, so its characters were generated before it and are not part of the
  * timed span — however many tokens a provider batched into it.
  */
-export interface DeltaSpan {
+interface DeltaSpan {
 	chars: number;
 	firstChunkChars: number;
 	seconds: number;
 }
 
-/** Share of a span's output generated inside its timed window (0 when nothing was). */
+/**
+ * Share of a span's output generated inside its timed window: 0 when nothing
+ * was, or when the window is too short to time.
+ */
 function timedShare(span: DeltaSpan | undefined): number {
-	if (span === undefined || span.seconds <= 0 || span.chars <= 0) return 0;
+	if (span === undefined || span.seconds < MIN_RATE_SECONDS || span.chars <= 0) return 0;
 	return Math.max(0, span.chars - span.firstChunkChars) / span.chars;
 }
 
 /** Settled-measurement inputs derived from the provider's usage payload. */
-export interface SettledMeasurement {
+interface SettledMeasurement {
 	/** Uncached input tokens; Pi normalizes `usage.input` to uncached input. */
 	uncachedInputTokens?: number;
 	cacheWriteTokens?: number;
@@ -188,7 +193,7 @@ export interface SettledMeasurement {
 }
 
 /** A settled decode rate and the token/time sample behind it. */
-export interface DecodeRate {
+interface DecodeRate {
 	tokensPerSecond: number;
 	approximate: boolean;
 	/** Tokens attributed to the timed window. */
@@ -291,7 +296,7 @@ export class CharsPerTokenCalibration {
 }
 
 /** Snapshot of the last settled measurement, rendered by `/throughput`. */
-export interface ThroughputRun {
+interface ThroughputRun {
 	provider?: string;
 	model?: string;
 	ttftSeconds?: number;
@@ -348,17 +353,21 @@ export function runReadout(run: ThroughputRun | undefined, now: number): string 
 				`• reasoning: ${compact(result.excludedReasoningTokens)} tok, excluded — the rate is timed on the answer stream`,
 			);
 		}
-	} else if (run.outputTokens !== undefined) {
-		lines.push(`• decode: ${run.outputTokens} tok · rate unavailable`);
 	} else if (result !== undefined) {
+		// The footer showed this same estimate; reported output tokens that
+		// could not be timed (e.g. an answer that arrived in one chunk) are noted.
 		const ratio = result.charsPerToken ?? CHARS_PER_TOKEN;
 		const basis =
 			run.charsPerToken === undefined
 				? `chars/${CHARS_PER_TOKEN} estimate`
 				: `${ratio.toFixed(1)} chars/tok, calibrated`;
+		const reported =
+			run.outputTokens === undefined ? "" : ` · ${run.outputTokens} output tok, not timed`;
 		lines.push(
-			`• decode: ~${result.tokensPerSecond.toFixed(1)} tok/s · ~${Math.round(result.tokens)} tok timed (${basis})`,
+			`• decode: ~${result.tokensPerSecond.toFixed(1)} tok/s · ~${Math.round(result.tokens)} tok timed (${basis})${reported}`,
 		);
+	} else if (run.outputTokens !== undefined) {
+		lines.push(`• decode: ${run.outputTokens} tok · rate unavailable`);
 	} else {
 		lines.push("• decode: no output tokens");
 	}
@@ -539,7 +548,7 @@ export default function registerLiveThroughput(
 		// arrive far faster than the TUI needs to repaint; both guards keep the
 		// footer to one honest write per window.
 		const span = all.span();
-		if (span === undefined || span.seconds < MIN_LIVE_RATE_SECONDS) return;
+		if (span === undefined || span.seconds < MIN_RATE_SECONDS) return;
 		if (now - lastDisplayAt < UPDATE_INTERVAL_MS) return;
 		lastDisplayAt = now;
 		const live = decodeRate({
@@ -576,6 +585,10 @@ export default function registerLiveThroughput(
 		// example a restored transcript entry) measured nothing; keep the
 		// previous line rather than replacing it with an empty one.
 		if (ttftSeconds === undefined && outputTokens === undefined && allSpan === undefined) {
+			// An aborted or failed request still ends its timing: without this a
+			// transport lacking the request hook would carry the stale start
+			// (and the idle time after it) into the next turn's TTFT.
+			requestStartedAt = undefined;
 			return;
 		}
 
@@ -720,7 +733,7 @@ export default function registerLiveThroughput(
 					await handleToggle(rest, ctx);
 					return;
 				case "help":
-					await showHelp(
+					showHelp(
 						ctx,
 						commandHelp({
 							title: "Live throughput",

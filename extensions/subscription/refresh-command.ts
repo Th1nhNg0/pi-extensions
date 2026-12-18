@@ -10,12 +10,8 @@ export interface RefreshResult {
 
 /** Unambiguous short names accepted as `/usage refresh <target>` aliases. */
 const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
-	opencode: "opencode-go",
-	"opencode-zen": "opencode-go",
-	zen: "opencode-go",
 	codex: "openai-codex",
 	chatgpt: "openai",
-	deepseek: "deepseek",
 };
 
 /** Resolve a refresh target against an ordered provider list. */

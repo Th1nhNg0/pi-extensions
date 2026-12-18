@@ -484,13 +484,28 @@ test("DeepSeek peak windows follow the coming weekday across a DST change", () =
 		// US DST starts Sun 2026-03-08, so Saturday's readout must already show
 		// the EDT clock times of the Monday windows it describes.
 		const saturday = formatDeepSeekPeakWindows(Date.parse("2026-03-07T12:00:00.000Z"));
-		assert.match(saturday, /21:00–00:00 \+1, 02:00 \+1–06:00 \+1 \(local\)/);
+		// Monday 01:00 UTC is Sunday evening in New York: the day before the billing day.
+		assert.match(saturday, /21:00 -1–00:00, 02:00–06:00 \(local\)/);
 		assert.equal(saturday, formatDeepSeekPeakWindows(Date.parse("2026-03-09T12:00:00.000Z")));
 		// A weekday anchors to its own UTC day, using that day's offset.
 		assert.match(
 			formatDeepSeekPeakWindows(Date.parse("2026-03-06T12:00:00.000Z")),
-			/20:00–23:00, 01:00 \+1–05:00 \+1 \(local\)/,
+			/20:00 -1–23:00 -1, 01:00–05:00 \(local\)/,
 		);
+	} finally {
+		if (original === undefined) delete process.env.TZ;
+		else process.env.TZ = original;
+	}
+});
+
+test("DeepSeek local windows mark edges off the UTC billing day", () => {
+	const original = process.env.TZ;
+	try {
+		const monday = Date.parse("2026-09-07T12:00:00.000Z");
+		process.env.TZ = "Asia/Ho_Chi_Minh";
+		assert.match(formatDeepSeekPeakWindows(monday), /^08:00–11:00, 13:00–17:00 \(local\)/);
+		process.env.TZ = "Pacific/Kiritimati";
+		assert.match(formatDeepSeekPeakWindows(monday), /^15:00–18:00, 20:00–00:00 \+1 \(local\)/);
 	} finally {
 		if (original === undefined) delete process.env.TZ;
 		else process.env.TZ = original;
@@ -635,10 +650,10 @@ test("resolveRefreshTargets defaults to every provider and honours narrowing", (
 		resolveRefreshTargets("active", usageProviderCfgs, "openai")?.map((c) => c.id),
 		["openai"],
 	);
-	assert.deepEqual(
-		resolveRefreshTargets("zen", usageProviderCfgs)?.map((c) => c.id),
-		["opencode-go"],
-	);
+	// Zen is Pi's separate `opencode` provider, not OpenCode Go.
+	for (const target of ["zen", "opencode-zen", "opencode"]) {
+		assert.equal(resolveRefreshTargets(target, usageProviderCfgs), undefined, target);
+	}
 	assert.equal(resolveRefreshTargets("google", usageProviderCfgs), undefined);
 });
 
@@ -711,14 +726,110 @@ test("envValue returns the first non-empty trimmed variable", async () => {
 	assert.equal(envValue(["A", "B"], { B: "" }), undefined);
 });
 
-test("resolveApiKey prefers the environment and names every variable when missing", async () => {
-	const { resolveApiKey, MissingCredentialError } = await import(
+function fakeCredentials(keys: Record<string, string | Error>) {
+	return {
+		async getProviderAuth(provider: string) {
+			const key = keys[provider];
+			if (key instanceof Error) throw key;
+			return key === undefined ? undefined : { auth: { apiKey: key } };
+		},
+		getProviderAuthStatus: (provider: string) => ({ configured: provider in keys }),
+		isUsingOAuth: ({ provider }: { provider: string }) => provider === "openai" && "openai" in keys,
+	};
+}
+
+test("resolveUsageKey uses Pi's credential before the fallback variables", async () => {
+	const { resolveUsageKey, MissingCredentialError } = await import(
 		"../extensions/subscription/credentials.ts"
 	);
-	assert.equal(resolveApiKey("pi-test-no-such-provider", ["KEY"], { KEY: " k " }), "k");
-	assert.throws(
-		() => resolveApiKey("pi-test-no-such-provider", ["KEY_A", "KEY_B"], {}),
+	const env = { FALLBACK: " env-token " };
+	// Pi already ran any `!command` and applied its stored-over-env priority.
+	assert.equal(
+		await resolveUsageKey(fakeCredentials({ deepseek: "pi-key" }), "deepseek", ["FALLBACK"], env),
+		"pi-key",
+	);
+	assert.equal(
+		await resolveUsageKey(fakeCredentials({}), "openai-codex", ["FALLBACK"], env),
+		"env-token",
+	);
+	await assert.rejects(
+		resolveUsageKey(fakeCredentials({}), "deepseek", [], {}),
 		(error: unknown) =>
-			error instanceof MissingCredentialError && /KEY_A \/ KEY_B or auth\.json/.test(error.message),
+			error instanceof MissingCredentialError &&
+			/deepseek \(\/login deepseek or DEEPSEEK_API_KEY\)/.test(error.message),
+	);
+	await assert.rejects(resolveUsageKey(undefined, "opencode-go", [], {}), MissingCredentialError);
+	// A stored credential that fails to resolve is a real failure, not "no key".
+	const failure = new Error("API key auth failed for provider deepseek");
+	await assert.rejects(
+		resolveUsageKey(fakeCredentials({ deepseek: failure }), "deepseek", ["FALLBACK"], env),
+		(error: unknown) => error === failure,
+	);
+});
+
+test("hasUsageCredential follows Pi's auth status and the Codex token variables", async () => {
+	const { hasUsageCredential } = await import("../extensions/subscription/credentials.ts");
+	const source = fakeCredentials({ deepseek: "k", openai: "oauth-token" });
+	assert.equal(hasUsageCredential(source, "deepseek", {}), true);
+	assert.equal(hasUsageCredential(source, "opencode-go", {}), false);
+	assert.equal(hasUsageCredential(source, "openai", {}), true);
+	assert.equal(hasUsageCredential(source, "unknown-provider", {}), false);
+	// An OpenAI API key is configured but is not a ChatGPT plan.
+	const apiKeyOnly = { ...fakeCredentials({ openai: "sk" }), isUsingOAuth: () => false };
+	assert.equal(hasUsageCredential(apiKeyOnly, "openai", {}), false);
+	assert.equal(hasUsageCredential(undefined, "openai-codex", {}), false);
+	assert.equal(hasUsageCredential(undefined, "openai-codex", { CODEX_ACCESS_TOKEN: "t" }), true);
+	const stale = {
+		...fakeCredentials({}),
+		getProviderAuthStatus: () => {
+			throw new Error("ctx is stale");
+		},
+	};
+	assert.equal(hasUsageCredential(stale, "deepseek", {}), false);
+});
+
+test("codexAccountId reads the ChatGPT account claim and ignores other tokens", async () => {
+	const { codexAccountId } = await import("../extensions/subscription/codex-usage.ts");
+	const jwt = (claims: unknown) =>
+		`h.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.s`;
+	assert.equal(
+		codexAccountId(jwt({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-1" } })),
+		"acct-1",
+	);
+	assert.equal(codexAccountId(jwt({ sub: "user" })), undefined);
+	assert.equal(codexAccountId("opaque-token"), undefined);
+	assert.equal(codexAccountId("a.%%%.c"), undefined);
+});
+
+test("Codex usage requests send the token's account id", async (t) => {
+	const { codexCfg } = await import("../extensions/subscription/codex-usage.ts");
+	const token = `h.${Buffer.from(
+		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct-9" } }),
+	).toString("base64url")}.s`;
+	const fetch = t.mock.method(
+		globalThis,
+		"fetch",
+		async () =>
+			new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 7 } } }), {
+				status: 200,
+			}),
+	);
+	const data = await codexCfg.fetchUsage(undefined, fakeCredentials({ "openai-codex": token }));
+	assert.equal(data.windows.weekly, 7);
+	const headers = (fetch.mock.calls[0].arguments[1] as RequestInit).headers as Record<
+		string,
+		string
+	>;
+	assert.equal(headers.Authorization, `Bearer ${token}`);
+	assert.equal(headers["chatgpt-account-id"], "acct-9");
+});
+
+test("provider requests fail with the HTTP status", async (t) => {
+	const { fetchJson, HttpStatusError } = await import("../extensions/subscription/http.ts");
+	t.mock.method(globalThis, "fetch", async () => new Response("nope", { status: 401 }));
+	await assert.rejects(
+		fetchJson("https://example.invalid/usage", {}),
+		(error: unknown) =>
+			error instanceof HttpStatusError && error.status === 401 && error.message === "HTTP 401",
 	);
 });

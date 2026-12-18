@@ -12,32 +12,9 @@ export function truncateText(value: string, maxLength = MAX_ACTIVITY_TEXT_LENGTH
 	return `${characters.slice(0, Math.max(0, maxLength - 1)).join("")}…`;
 }
 
-/** Determine whether a model supports reasoning/thinking mode. */
-export function isReasoningSupported(model?: {
-	reasoning?: boolean;
-	thinkingLevelMap?: unknown;
-	id?: string;
-}): boolean {
-	if (!model) return false;
-	if (typeof model.reasoning === "boolean") return model.reasoning;
-	if (model.thinkingLevelMap && typeof model.thinkingLevelMap === "object") {
-		return Object.keys(model.thinkingLevelMap).length > 0;
-	}
-	const id = model.id?.toLowerCase() ?? "";
-	if (
-		id.includes("claude-3-7") ||
-		id.includes("claude-4") ||
-		id.includes("claude-opus") ||
-		id.includes("claude-sonnet") ||
-		id.startsWith("o1") ||
-		id.startsWith("o3") ||
-		id.startsWith("o4") ||
-		id.includes("gemini-2.5-pro") ||
-		id.includes("deepseek-r1")
-	) {
-		return true;
-	}
-	return false;
+/** Whether a model supports reasoning; Pi's model metadata always says so. */
+export function isReasoningSupported(model?: { reasoning?: boolean }): boolean {
+	return model?.reasoning === true;
 }
 
 /** Diagnostic full model label (e.g. `openai-codex/gpt-5` or `openai-codex/gpt-5 (high)`). */
@@ -112,11 +89,11 @@ function formatProviderFallback(provider: string): string {
 		case "github":
 			return "GitHub";
 		default:
-			return formatModelWords(provider, true);
+			return formatModelWords(provider);
 	}
 }
 
-function formatModelWords(value: string, _capitalizeFirst = true): string {
+function formatModelWords(value: string): string {
 	const tokens = value
 		.replace(/[_]/g, " ")
 		.split(/[-\s]+/)
@@ -185,18 +162,14 @@ export function formatDiscordModelLabel(
 		for (const [pattern, prefix] of KNOWN_PREFIXES) {
 			if (pattern.test(transformed)) {
 				const rest = transformed.replace(pattern, "");
-				if (prefix.endsWith("-")) {
-					baseLabel = `${prefix}${formatModelWords(rest, false)}`;
-				} else {
-					baseLabel = `${prefix}${formatModelWords(rest, true)}`;
-				}
+				baseLabel = `${prefix}${formatModelWords(rest)}`;
 				matched = true;
 				break;
 			}
 		}
 
 		if (!matched) {
-			baseLabel = formatModelWords(transformed, true);
+			baseLabel = formatModelWords(transformed);
 		}
 	}
 

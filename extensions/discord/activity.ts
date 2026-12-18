@@ -7,7 +7,6 @@ import {
 	type PresencePhase,
 } from "./actions.ts";
 import { formatDiscordModelLabel, truncateText } from "./model-labels.ts";
-import { isSubagentRecord } from "./session-state.ts";
 import type {
 	ContextSnapshot,
 	PresenceState,
@@ -79,7 +78,6 @@ export function parsePrivacyMode(value: string | undefined): PresencePrivacyMode
 export function formatPublicMetrics(
 	usage: UsageTotals,
 	context?: ContextSnapshot,
-	_privacy: PresencePrivacyMode = "strict",
 	showCost = true,
 ): string {
 	const parts: string[] = [];
@@ -110,7 +108,7 @@ export function formatSingleSessionState(
 	privacy: PresencePrivacyMode = "strict",
 	showCost = true,
 ): string {
-	const metrics = formatPublicMetrics(record.usage, record.context, privacy, showCost);
+	const metrics = formatPublicMetrics(record.usage, record.context, showCost);
 	if (privacy === "project") {
 		const project = truncateText(record.projectName || "project", 48);
 		return truncateText(`${project} · ${metrics}`);
@@ -206,12 +204,9 @@ export function attachAssetsAndButtons(
 		}
 		const largeText = options.largeImageText ?? DEFAULT_LARGE_IMAGE_TEXT;
 
-		if (largeKey.startsWith("http://") || largeKey.startsWith("https://")) {
-			activity.largeImageUrl = largeKey;
-			activity.largeImageKey = largeKey;
-		} else {
-			activity.largeImageKey = largeKey;
-		}
+		// Discord accepts an https URL as the image key itself. The separate
+		// largeImageUrl field is a click-through link, not the image source.
+		activity.largeImageKey = largeKey;
 		activity.largeImageText = truncateText(largeText, 128);
 	}
 
@@ -233,12 +228,7 @@ export function attachAssetsAndButtons(
 
 		const smallText = options.smallImageText ?? formatAction(effectiveAction, phase, subagents);
 
-		if (smallKey.startsWith("http://") || smallKey.startsWith("https://")) {
-			activity.smallImageUrl = smallKey;
-			activity.smallImageKey = smallKey;
-		} else {
-			activity.smallImageKey = smallKey;
-		}
+		activity.smallImageKey = smallKey;
 		activity.smallImageText = truncateText(smallText, 128);
 
 		// If a small image is set, Discord requires large_image to be present too
@@ -293,15 +283,6 @@ export function buildMultiSessionActivity(
 	orderedRecords?: SessionRecord[],
 ): PresenceActivity {
 	const records = orderedRecords ?? orderedSessions(state);
-	if (records.length === 0) {
-		return {
-			details: "0 Pi sessions · 0 tok",
-			state: "Pi · Idle",
-			startTimestamp: Date.now(),
-			instance: true,
-		};
-	}
-
 	const primary = records[0];
 	const summary = summarizeRecords(records);
 	const showCost = options.showCost ?? true;
@@ -329,19 +310,15 @@ export function buildMultiSessionActivity(
 	return activity;
 }
 
+/**
+ * Build the published activity. The publisher's own record is always in the
+ * state it publishes, so there is at least one session.
+ */
 export function buildAggregateActivity(
 	state: PresenceState,
 	options: ActivityBuildOptions = {},
 ): PresenceActivity {
 	const records = orderedSessions(state);
-	if (records.length === 0) {
-		return {
-			details: "0 Pi sessions · 0 tok",
-			state: "Pi · Idle",
-			startTimestamp: state.updatedAt || Date.now(),
-			instance: true,
-		};
-	}
 	if (records.length === 1) {
 		return buildSingleSessionActivity(records[0], options);
 	}
@@ -365,10 +342,8 @@ export function isActivityEqual(a?: PresenceActivity, b?: PresenceActivity): boo
 		a.startTimestamp !== b.startTimestamp ||
 		a.endTimestamp !== b.endTimestamp ||
 		a.largeImageKey !== b.largeImageKey ||
-		a.largeImageUrl !== b.largeImageUrl ||
 		a.largeImageText !== b.largeImageText ||
 		a.smallImageKey !== b.smallImageKey ||
-		a.smallImageUrl !== b.smallImageUrl ||
 		a.smallImageText !== b.smallImageText ||
 		a.instance !== b.instance
 	) {
@@ -388,13 +363,13 @@ export function isActivityEqual(a?: PresenceActivity, b?: PresenceActivity): boo
 }
 
 export function orderedSessions(state: PresenceState): SessionRecord[] {
-	const records = Object.values(state.sessions).filter((r) => !isSubagentRecord(r));
+	const records = Object.values(state.sessions);
 	const publisher = state.publisherId ? state.sessions[state.publisherId] : undefined;
 	return records.sort((a, b) => {
 		const aActive = a.phase !== "idle" || (a.activeSubagents ?? 0) > 0;
 		const bActive = b.phase !== "idle" || (b.activeSubagents ?? 0) > 0;
 		if (aActive !== bActive) return aActive ? -1 : 1;
-		if (publisher && !isSubagentRecord(publisher)) {
+		if (publisher) {
 			if (a.sessionId === publisher.sessionId) return -1;
 			if (b.sessionId === publisher.sessionId) return 1;
 		}

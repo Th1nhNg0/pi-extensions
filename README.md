@@ -13,7 +13,7 @@ Adds a minimal usage readout to Pi's footer status line — directly below the m
 #### Supported Providers
 
 * **OpenAI / ChatGPT** (`openai` with ChatGPT OAuth: usage-settings link; API-key accounts are excluded)
-* **OpenAI Codex (legacy, `openai-codex`)** (Plus/Team/Pro plan 5h rolling & weekly quota windows, plus banked rate-limit resets)
+* **OpenAI Codex (`openai-codex`)** (Plus/Team/Pro plan 5h rolling & weekly quota windows, plus banked rate-limit resets)
 * **OpenCode Go** (Rolling, Weekly, and Monthly limits, plus DeepSeek peak/off-peak indicator)
 * **DeepSeek API** (Account balance from `/user/balance`, plus peak/off-peak billing windows shown in your local time)
 
@@ -56,22 +56,22 @@ All controls live under one `/usage` command:
 
 - Bare `/usage` opens the same interactive settings menu as `/goal` in the TUI (footer style, refresh, and the detailed readout as menu screens). Outside the TUI it shows every window for **logged-in** providers (Pi credentials or environment tokens/API keys; logged-out providers are hidden even if cached usage exists) as a detailed readout (percents, bars, reset countdowns + absolute reset times, plan, balance, and freshness). Only the active provider is live-fetched; the rest render from cache. It works even while the footer is hidden. For DeepSeek it also lists both peak windows (Monday–Friday UTC days only, so weekends never bill peak) in your local time alongside their canonical UTC ranges.
 - `/usage toggle` cycles the status line through bar cells (`bars`), bare percentages (`percent`), and hidden (`off`). Pass a mode to jump straight to it, e.g. `/usage toggle percent`. While hidden, no status is shown and no provider requests are made; toggling back re-renders (or refetches) immediately. The choice persists across sessions in the Pi agent directory.
-- `/usage refresh [all|<provider>|active]` requests fresh usage immediately, bypassing cooldowns. It refreshes **every** configured provider by default; pass `active` for just the provider behind the current model, or a provider id/alias (`opencode-go`, `zen`, `openai`, `chatgpt`, `openai-codex`, `codex`, `deepseek`, …) for a single one. An unknown target warns without issuing any request. Providers with no stored credential are reported as *skipped* rather than failed, and only the provider active at completion owns the footer status and wake timer. When the display is `off`, this command makes no requests; enable it with `/usage toggle` first. Automatic retries recover from temporary provider failures without needing a model switch or reload.
+- `/usage refresh [all|<provider>|active]` requests fresh usage immediately, bypassing cooldowns. It refreshes **every** configured provider by default; pass `active` for just the provider behind the current model, or a provider id/alias (`opencode-go`, `openai`, `chatgpt`, `openai-codex`, `codex`, `deepseek`) for a single one. An unknown target warns without issuing any request. Providers with no stored credential are reported as *skipped* rather than failed, and only the provider active at completion owns the footer status and wake timer. When the display is `off`, this command makes no requests; enable it with `/usage toggle` first. Automatic retries recover from temporary provider failures without needing a model switch or reload.
 
 #### Credentials & Environment Variables
 
-Each provider reads its credential from the first non-empty environment variable, then from Pi's `auth.json`:
+Credentials resolve through Pi, exactly as Pi uses them for requests: a credential saved with `/login` wins over the environment, `!command` and `$VAR` keys in `auth.json` are run, and OAuth tokens are refreshed before they expire.
 
-| Provider | Environment variables | `auth.json` entry |
+| Provider | Pi login (`auth.json`) | Environment variables |
 | :--- | :--- | :--- |
-| OpenCode Go | `OPENCODE_API_KEY` | `opencode-go` (API key) |
-| DeepSeek API | `DEEPSEEK_API_KEY` | `deepseek` (API key) |
-| OpenAI (ChatGPT subscription) | — | `openai` (OAuth; sign in with ChatGPT via `/login openai`) |
-| OpenAI Codex (legacy) | `OPENAI_CODEX_TOKEN`, `CODEX_ACCESS_TOKEN`, `CHATGPT_ACCESS_TOKEN` | `openai-codex` (OAuth) |
+| OpenCode Go | `opencode-go` (API key) | `OPENCODE_API_KEY` |
+| DeepSeek API | `deepseek` (API key) | `DEEPSEEK_API_KEY` |
+| OpenAI (ChatGPT subscription) | `openai` (OAuth; `/login openai`) | — |
+| OpenAI Codex | `openai-codex` (OAuth) | `OPENAI_CODEX_TOKEN`, `CODEX_ACCESS_TOKEN`, `CHATGPT_ACCESS_TOKEN` (used only when Pi has no `openai-codex` login) |
 
-`openai` supports both API keys and the new ChatGPT OAuth flow. Only a stored OAuth credential counts as a ChatGPT subscription here; `OPENAI_API_KEY` and legacy Codex tokens do not. The new grant targets `api.openai.com`, not the Codex backend. OpenAI’s [current integration guide](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions) points to [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage) rather than documenting a quota-read API. Consequently, the footer is hidden for `openai`, while `/usage` provides the usage-settings link. Neither polls or fabricates quota bars or reset times. `/usage refresh openai` (or `chatgpt` / `active`) reports quota refresh as unavailable, not failed. Legacy `openai-codex` retains its quota polling and credential aliases.
+`openai` supports both API keys and the ChatGPT OAuth flow. Only a stored OAuth credential counts as a ChatGPT subscription here; `OPENAI_API_KEY` and Codex tokens do not. The new grant targets `api.openai.com`, not the Codex backend. OpenAI’s [current integration guide](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions) points to [ChatGPT Settings → Usage](https://chatgpt.com/settings/usage) rather than documenting a quota-read API. Consequently, the footer is hidden for `openai`, while `/usage` provides the usage-settings link. Neither polls or fabricates quota bars or reset times. `/usage refresh openai` (or `chatgpt` / `active`) reports quota refresh as unavailable, not failed. `openai-codex` keeps its quota polling and its token variables.
 
-The Codex usage endpoint sits behind Cloudflare and needs a browser User-Agent; set `CODEX_USER_AGENT` to replace the built-in one if it starts getting rejected.
+The Codex usage endpoint sits behind Cloudflare and needs a browser User-Agent; set `CODEX_USER_AGENT` to replace the built-in one if it starts getting rejected. Requests also send the token's `chatgpt-account-id`, as Pi's Codex provider does.
 
 ```text
 Subscription usage — openai-codex (plus) • gpt-5
@@ -135,7 +135,7 @@ Discord Presence **never** sends:
 
 Configure how much metadata is visible in Discord via `/discord privacy [strict|project]` or `PI_DISCORD_PRIVACY`:
 
-* `strict` (**Default**): Hides the project name completely for maximum privacy. Price is included by default when pricing is available.
+* `strict` (**Default**): Hides the project name. Model, activity and usage (tokens, context, cost) are shown in both modes; price is included by default when pricing is available.
 
   ```text
   Thinking · Claude 3.7 Sonnet (high)
@@ -160,8 +160,11 @@ All presence controls are consolidated under a single clean `/discord` command:
 | `/discord` | `/discord` | Open the interactive settings menu: presence, privacy, cost, and buttons, plus status and configuration screens. |
 | `/discord status` | `/discord status` | View live connection status, publisher details, active models, token metrics, and per-session diagnostics. |
 | `/discord privacy` | `/discord privacy [strict\|project]` | Cycle or set privacy mode immediately without restarting Pi. Persists across sessions. |
-| `/discord toggle` | `/discord toggle [on\|off]` | Turn Discord Presence publishing on or off on the fly. Persists in preferences. |
+| `/discord toggle` | `/discord toggle [on\|off]` | Turn Discord Presence on or off for every Pi session, including the one publishing. Persists in preferences. |
+| `/discord cost` | `/discord cost [on\|off]` | Show or hide token cost in the presence. Persists in preferences. |
+| `/discord buttons` | `/discord buttons [on\|off]` | Enable or disable the Discord profile buttons. Persists in preferences. |
 | `/discord config` | `/discord config` | View an overview of all active settings, client ID, image keys, and preferences. |
+| `/discord help` | `/discord help` | Show the subcommands and current settings. |
 
 #### ⚙️ Configuration & Environment Variables
 
@@ -172,7 +175,7 @@ All variables are optional; defaults work without configuring any of them. The e
 | `PI_DISCORD_CLIENT_ID` | `1541350417143955466` | Custom Discord Application Client ID snowflake. Custom IDs disable default assets unless explicitly configured. |
 | `PI_DISCORD_PRIVACY` | `strict` | Privacy level: `strict` or `project`. |
 | `PI_DISCORD_BUTTONS` | `on` | Set to `off` (or `false`/`0`/`no`) to disable the default static Discord profile buttons. |
-| `PI_DISCORD_LARGE_IMAGE` | `pi` | Large Rich Presence asset key or image URL. Set to `off` to disable. |
+| `PI_DISCORD_LARGE_IMAGE` | Pi app icon | Large Rich Presence asset key or image URL (an https URL is used as the image itself). Defaults to the Pi app icon for the built-in client ID. Set to `off` to disable. |
 | `PI_DISCORD_SMALL_IMAGES` | `on` | Action badge asset key (`thinking`, `reading`, `editing`, `searching`, `running`, `testing`, `browsing`, `idle`), custom asset key, or image URL. Set to `off` to disable. |
 | `PI_DISCORD_SHOW_COST` | `on` | Set to `off` (or `false`/`0`/`no`) to hide price from public Discord presence. |
 | `PI_DISCORD_TRANSPORT` | `auto` | `ipc` or `wsl`; WSL auto-selects the `npiperelay.exe` bridge for Windows Discord. |
@@ -216,9 +219,9 @@ export PI_DISCORD_NPIPERELAY=/mnt/c/Users/<windows-user>/bin/npiperelay.exe
 
 Keep Discord Desktop running on Windows, restart Pi, and run `/discord status`. Set `PI_DISCORD_TRANSPORT=ipc` only when Discord is running inside Linux instead.
 
-Multiple Pi sessions share a registry in the Pi agent directory (`~/.pi/agent` by default; honors `PI_CODING_AGENT_DIR`). One session publishes aggregate activity while the others send heartbeats. If the publisher exits, another active session takes over; stale sessions are removed automatically. Usage totals include assistant/tool results plus compaction and branch-summary calls. Registry locks renew their lease during long operations, and rapid tool/phase updates are coalesced into the newest pending state, which is published at most once per Discord Rich Presence window (15s). Publishing faster than that makes Discord silently clear the presence, so the cadence is capped by `PI_DISCORD_MIN_INTERVAL_MS` and reconnects keep to Discord's limit of 2 IPC connections per minute.
+Multiple Pi sessions share a registry in the Pi agent directory (`~/.pi/agent` by default; honors `PI_CODING_AGENT_DIR`). One session publishes aggregate activity while the others send heartbeats. If the publisher exits, another active session takes over; stale sessions are removed automatically. Usage totals match Pi's `/session`: every entry in the session file across all branches, including compaction and branch-summary calls, idle cache warming and usage recorded by other extensions with `pi.appendUsage()`. Registry locks renew their lease during long operations, and rapid tool/phase updates are coalesced into the newest pending state, which is published at most once per Discord Rich Presence window (15s). Publishing faster than that makes Discord silently clear the presence, so the cadence is capped by `PI_DISCORD_MIN_INTERVAL_MS` and reconnects keep to Discord's limit of 2 IPC connections per minute.
 
-The publisher reloads saved privacy preferences before each publish, so changes made from a standby session apply on the next publisher update (normally within one heartbeat). Reconnection attempts respect exponential backoff even during tool activity, and an off→on toggle restarts a stopped presence manager.
+Privacy, cost, buttons and on/off are shared preferences: the publisher reloads them before each publish, so a change made in any session applies to the published presence on the next publisher update, within the 15-second window rather than immediately. Reconnection attempts respect exponential backoff even during tool activity, and an off→on toggle restarts a stopped presence manager.
 
 ---
 
@@ -247,7 +250,7 @@ The line is cleared on session start, on model switch, by `/throughput toggle of
 * **Exact rate** — when the provider reports token usage on `message_end`, the reported output-token count is spread over the client-observed first-to-last delta interval. The chunk that opens the window was generated before it, so its share of the output (by characters) is excluded — however many tokens a provider batched into that first chunk. The `~` disappears. This matches the common OpenAI-compatible pattern of sending usage once, in a final chunk.
 * **Reasoning tokens** — when usage breaks out reasoning tokens (OpenAI Responses and Chat Completions, Gemini), the rate times the answer tokens over the answer deltas (text and tool calls) instead. Those providers hide reasoning or stream only a summary, so spreading thousands of reasoning tokens over the visible stream would report a rate orders of magnitude too high. `/throughput` names the excluded reasoning count.
 * **Monotonic timing** — intervals use `performance.now()`, so a wall-clock adjustment mid-stream cannot skew a rate.
-* **No invented numbers** — a rate needs at least 200 ms of stream time, so the first moments of a response keep the previous value instead of printing a divide-by-near-zero spike.
+* **No invented numbers** — a rate needs at least 200 ms of stream time, live or settled, so the first moments of a response, or a reply that arrives in one burst, keep the previous value instead of printing a divide-by-near-zero spike. When usage reports tokens that could not be timed, `/throughput` shows the same `~` estimate as the footer plus `N output tok, not timed`.
 * **Everything else** — TTFT (measured from Pi's `before_provider_request` hook to the first observed output delta), the uncached/cached input split, and the decode window — is in `/throughput`. TTFT also contains network, queue, scheduling, and stream-start overhead, so the `Input/TTFT` estimate it feeds is a client-side prompt-rate comparison, **not** authoritative server prefill throughput; cache reads are excluded because the model never re-read them.
 
 #### Provider Behavior
@@ -301,22 +304,22 @@ sent:   Improve the auth flow in `src/auth.ts`: refresh the session before it ex
 
 | Trigger | Behaviour |
 | :--- | :--- |
-| `/rewrite <prompt>` | Rewrites the given text and loads it into the editor. A prompt may start with a subcommand word (`help me…`, `context menu is broken`, `model the user table…`): it is only read as a subcommand when the rest matches that subcommand's arguments. |
+| `/rewrite <prompt>` | Rewrites the given text and loads it into the editor. A prompt may start with a subcommand word (`help me…`, `context menu is broken`, `model the user table…`): it is only read as a subcommand when the rest matches that subcommand's arguments (`model` needs `reset` or a `provider/id`). |
 | `/rewrite last` | Shows the previous rewrite: original, rewritten, or why it was unavailable. |
 
-Rewrites run while the footer shows `✦ rewriting prompt…`; in the TUI, **Esc** cancels. TUI and RPC modes place the result in the editor for review, and if the rewrite is unchanged, rejected, cancelled, or fails, your original draft is put back in the editor instead. A second `/rewrite` while one is running is refused (its draft is also put back); print/JSON modes reject the rewrite before making a model call because there is no editor to review it in. Nothing is sent until you press Enter — the improved prompt is an ordinary user message, with no extra conversation message.
+Rewrites run while the footer shows `✦ rewriting prompt…`; in the TUI, **Esc** cancels. TUI and RPC modes place the result in the editor for review, and if the rewrite is unchanged, rejected, cancelled, or fails, your original draft is put back in the editor instead. A second `/rewrite` while one is running is refused (its draft is also put back); one that Pi queued behind it never replaces the first result or text you typed, and its own result goes to `/rewrite last`; print/JSON modes reject the rewrite before making a model call because there is no editor to review it in. Nothing is sent until you press Enter — the improved prompt is an ordinary user message, with no extra conversation message.
 
 #### 🛡️ What the rewriter may not change
 
 The rewrite is validated before it can replace a prompt:
 
-* Verbatim tokens are compared: file paths, filenames, backticked spans, CLI flags, env vars, `SCREAMING_SNAKE_CASE` constants, `snake_case`/`camelCase`/`PascalCase` identifiers, and URLs must all survive. A dropped token rejects the rewrite and names what was lost.
+* Verbatim tokens are compared: file paths, filenames, backticked spans, CLI flags, env vars, `SCREAMING_SNAKE_CASE` constants, `snake_case`/`camelCase`/`PascalCase` identifiers, and URLs must all survive. A word pair such as `read/write` or `12/25` is prose, not a path, and sentence punctuation after a URL is not part of it. A dropped token rejects the rewrite and names what was lost.
 * Code fences must match, and the result may not grow past ~3× the original or shrink below ~⅓.
 * Assistant-voice output (`Sure!`, `Here's …`, `I'll …`) and empty output are rejected.
 * A rewrite that returns the prompt unchanged is reported as *already clear*, and the input text is put back in the editor exactly as typed.
 #### 🧠 The rewrite call
 
-One nested model call with its own system prompt, `cacheRetention: "none"`, a fresh `sessionId`, capped `maxTokens`, and minimal thinking, so it does not disturb the session's prompt cache or budget. The session model is used by default; `/rewrite model <provider/id>` points it at a cheaper one. Passed to the model: your prompt plus, optionally, the last three conversation messages (truncated) so references like "it" or "that test" still resolve. When the rewritten prompt comes back, no conversation history is rewritten, and nothing about the rewriting reaches the model that acts on it.
+One nested model call with its own system prompt, `cacheRetention: "none"`, a fresh `sessionId`, a `maxTokens` cap sized to the longest accepted rewrite plus the thinking budget, and minimal thinking, so it does not disturb the session's prompt cache or budget. The session model is used by default; `/rewrite model <provider/id>` points it at a cheaper one. Passed to the model: your prompt plus, optionally, the last three conversation messages (truncated) so references like "it" or "that test" still resolve. When the rewritten prompt comes back, no conversation history is rewritten, and nothing about the rewriting reaches the model that acts on it.
 
 #### Commands
 
@@ -331,13 +334,13 @@ One nested model call with its own system prompt, `cacheRetention: "none"`, a fr
 
 #### ⚙️ Configuration & Environment Variables
 
-All variables are optional. Environment values seed the model/context until a preference is saved; thinking and timeout are optional launch-time tuning.
+All variables are optional. Environment values seed the model/context; only settings you change with `/rewrite` are saved, and `PI_REWRITE_MODEL` and `PI_REWRITE_CONTEXT` keep applying to the rest; thinking and timeout are optional launch-time tuning.
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `PI_REWRITE_MODEL` | session model | Seed the rewrite model as `provider/model` until a saved preference exists. |
 | `PI_REWRITE_CONTEXT` | `on` | Seed context handling until a saved preference exists. |
-| `PI_REWRITE_THINKING` | `minimal` | Thinking level for the rewrite: `minimal` … `max`, or `default` to leave the provider's default in place. |
+| `PI_REWRITE_THINKING` | `minimal` | Thinking level for the rewrite: `minimal` … `max`, or `off` for no thinking (`default` is accepted as the old name of `off`). |
 | `PI_REWRITE_TIMEOUT_MS` | `15000` | Rewrite timeout; on expiry the original draft is kept. |
 
 Preferences persist in the Pi agent directory (`~/.pi/agent` by default; honors `PI_CODING_AGENT_DIR`).
@@ -347,7 +350,7 @@ Preferences persist in the Pi agent directory (`~/.pi/agent` by default; honors 
 * Each rewrite makes one extra model call only when requested; `/rewrite model` can use a cheaper model.
 * Pass the prompt as command arguments because Pi clears the editor before a command handler runs; the rewrite is loaded into the editor for review and is not sent automatically.
 * Validation catches structural damage (lost tokens, mangled fences, bloat, assistant chatter) but not subtle changes of meaning. `/rewrite last` shows the original next to the rewrite so you can compare before sending.
-* If you edit the TUI draft or submit another `/rewrite` while a rewrite is running, the older result will not overwrite that newer draft. `/rewrite last` retains the full original and result for recovery. RPC clients cannot expose remote typing through Pi's `getEditorText()`, so only newer rewrite commands can be detected there.
+* If you edit the TUI draft or submit another `/rewrite` while a rewrite is running, the older result will not overwrite that newer draft. `/rewrite last` retains the full original and result for recovery. RPC clients cannot expose remote typing through Pi's `getEditorText()`, so only newer rewrite commands can be detected there. A `/rewrite` that Pi queued while another ran leaves the editor as it finds it when that holds text.
 
 ---
 

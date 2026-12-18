@@ -5,7 +5,7 @@
  * does the same for its bare form. The menus are built from the same
  * pi-tui-kit primitives Pi Goal uses — declarative screens, current-value
  * settings rows, standard hints, Esc/Back navigation, and cancellation — so
- * all five commands navigate and render identically.
+ * all four commands navigate and render identically.
  *
  * pi-tui-kit (and the Pi TUI it imports) loads through a dynamic import on the
  * first menu open: sessions and the node test suite start without paying for
@@ -77,9 +77,6 @@ export async function showExtensionMenu<State, ScreenId extends string, ActionId
 				return;
 			}
 			menuCtx.ui.notify(`Settings menu failed: ${formatError(error)}`, "error");
-		},
-		onUnsupportedMode: (menuCtx, mode) => {
-			menuCtx.ui.notify(`The settings menu is unavailable in ${mode} mode.`, "warning");
 		},
 	});
 }

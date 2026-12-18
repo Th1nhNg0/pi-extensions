@@ -16,7 +16,6 @@ import {
 	cloneUsage,
 	emptyUsageTotals,
 	finiteNonNegative,
-	isSubagentRecord,
 } from "./session-state.ts";
 import type {
 	ContextSnapshot,
@@ -28,8 +27,7 @@ import type {
 import { FilePresenceStateStore } from "./state-store.ts";
 import { createDiscordPresenceTransport } from "./transport.ts";
 import type { DiscordPresenceTransport } from "./transport.ts";
-import { formatCost, formatTokenCount, mergeUsageTotals } from "./session-usage.ts";
-import type { UsageDelta } from "./session-usage.ts";
+import { formatCost, formatTokenCount } from "./session-usage.ts";
 
 export const CLIENT_ID_ENV = "PI_DISCORD_CLIENT_ID";
 export const PRIVACY_ENV = "PI_DISCORD_PRIVACY";
@@ -71,6 +69,19 @@ export type PresenceStatus =
 	| "disabled"
 	| "stopped";
 
+/**
+ * Settings every session shares through the preferences file. The publishing
+ * session re-reads them before each publish, so a change made in any session
+ * (including a standby one) takes effect on Discord.
+ */
+export interface PresenceSettings {
+	/** False when presence is switched off; the publisher then clears Discord. */
+	enabled?: boolean;
+	privacyMode?: PresencePrivacyMode;
+	showCost?: boolean;
+	enableButtons?: boolean;
+}
+
 export interface PresenceManagerOptions {
 	clientId: string;
 	projectName: string;
@@ -90,15 +101,13 @@ export interface PresenceManagerOptions {
 	retryBaseMs?: number;
 	retryCapMs?: number;
 	privacyMode?: PresencePrivacyMode;
-	/** Reload shared privacy policy before publishing (including standby changes). */
-	readPrivacyMode?: () => Promise<PresencePrivacyMode>;
+	/** Reload the shared settings before publishing (including standby changes). */
+	readSettings?: () => Promise<PresenceSettings>;
 	showCost?: boolean;
 	enableButtons?: boolean;
 	enableAssets?: boolean;
 	largeImageKey?: string;
 	smallImageKey?: string;
-	initialActiveSubagents?: number;
-	isSubagent?: boolean;
 	minPublishIntervalMs?: number;
 }
 
@@ -127,6 +136,14 @@ export function isRateLimitError(error: unknown): boolean {
 		message.includes("5011")
 	);
 }
+
+interface DrainHandle {
+	drain?: Promise<void>;
+	done: boolean;
+}
+
+/** What one publish attempt did, for status and backoff bookkeeping. */
+type PublishOutcome = "published" | "deferred" | "skipped";
 
 export function isRegistryLockError(error: unknown): boolean {
 	if (!error) return false;
@@ -169,7 +186,8 @@ export class DiscordPresenceManager {
 	private readonly retryBaseMs: number;
 	private readonly retryCapMs: number;
 	private privacyMode: PresencePrivacyMode;
-	private readonly readPrivacyMode?: () => Promise<PresencePrivacyMode>;
+	private readonly readSettings?: () => Promise<PresenceSettings>;
+	private presenceEnabled = true;
 	private showCost: boolean;
 	private enableButtons?: boolean;
 	private enableAssets?: boolean;
@@ -202,8 +220,10 @@ export class DiscordPresenceManager {
 	private registryDrain: Promise<void> | undefined;
 	private stopPromise: Promise<void> | undefined;
 	private lastPublishedActivity: PresenceActivity | undefined;
+	/** No publish before this time: after a rate limit or a rejected activity. */
 	private rateLimitBackoffUntil = 0;
 	private consecutiveRateLimits = 0;
+	private rejectionWarningShown = false;
 	private publishThrottleTimer: ReturnType<typeof setTimeout> | undefined;
 
 	constructor(options: PresenceManagerOptions) {
@@ -216,7 +236,7 @@ export class DiscordPresenceManager {
 		this.retryBaseMs = options.retryBaseMs ?? RETRY_BASE_MS;
 		this.retryCapMs = options.retryCapMs ?? RETRY_CAP_MS;
 		this.privacyMode = options.privacyMode ?? parsePrivacyMode(process.env[PRIVACY_ENV]);
-		this.readPrivacyMode = options.readPrivacyMode;
+		this.readSettings = options.readSettings;
 		this.showCost = options.showCost ?? true;
 		this.enableButtons = options.enableButtons;
 		this.enableAssets = options.enableAssets;
@@ -245,11 +265,6 @@ export class DiscordPresenceManager {
 			lastSeenAt: startedAt,
 			usage: cloneUsage(options.initialUsage ?? emptyUsageTotals()),
 			context: options.initialContext ? { ...options.initialContext } : undefined,
-			activeSubagents:
-				options.initialActiveSubagents !== undefined && options.initialActiveSubagents > 0
-					? Math.floor(options.initialActiveSubagents)
-					: undefined,
-			isSubagent: options.isSubagent,
 		};
 	}
 
@@ -269,24 +284,21 @@ export class DiscordPresenceManager {
 		return this.privacyMode;
 	}
 
+	// Settings changes go through the normal publish interval: forcing them
+	// would let quick menu changes exceed Discord's one update per 15 seconds.
 	setPrivacyMode(mode: PresencePrivacyMode): Promise<void> {
 		this.privacyMode = mode;
-		return this.refresh();
+		return this.refresh(false);
 	}
 
 	setShowCost(showCost: boolean): Promise<void> {
 		this.showCost = showCost;
-		return this.refresh();
+		return this.refresh(false);
 	}
 
 	setEnableButtons(enable: boolean | undefined): Promise<void> {
 		this.enableButtons = enable;
-		return this.refresh();
-	}
-
-	setEnableAssets(enable: boolean | undefined): Promise<void> {
-		this.enableAssets = enable;
-		return this.refresh();
+		return this.refresh(false);
 	}
 
 	getStatusText(): string {
@@ -300,7 +312,7 @@ export class DiscordPresenceManager {
 			case "reconnecting":
 				return "retrying";
 			case "disabled":
-				return "disabled";
+				return "disabled (presence is switched off)";
 			case "stopped":
 				return "stopped";
 			default:
@@ -363,8 +375,21 @@ export class DiscordPresenceManager {
 		return this.enqueueRegistryUpdate();
 	}
 
-	recordUsage(delta: UsageDelta): Promise<void> {
-		this.record.usage = mergeUsageTotals(this.record.usage, delta);
+	/** Replace this session's usage totals; unchanged totals write nothing. */
+	setUsage(usage: UsageTotals): Promise<void> {
+		const current = this.record.usage;
+		if (
+			current.input === usage.input &&
+			current.output === usage.output &&
+			current.cacheRead === usage.cacheRead &&
+			current.cacheWrite === usage.cacheWrite &&
+			current.total === usage.total &&
+			current.cost === usage.cost &&
+			current.costComplete === usage.costComplete
+		) {
+			return this.registryDrain ?? Promise.resolve();
+		}
+		this.record.usage = cloneUsage(usage);
 		return this.enqueueRegistryUpdate();
 	}
 
@@ -391,21 +416,23 @@ export class DiscordPresenceManager {
 		return this.enqueueRegistryUpdate();
 	}
 
-	getActiveSubagents(): number {
-		return this.record.activeSubagents ?? 0;
-	}
-
-	/** Force a state read; useful for diagnostics and deterministic tests. */
-	async refresh(): Promise<void> {
+	/**
+	 * Read the registry and publish. `force` skips the minimum publish interval
+	 * (never a rate-limit backoff); settings changes pass false.
+	 */
+	async refresh(force = true): Promise<void> {
 		if (!this.started || this.disposed) return;
 		try {
-			await this.applyState(await this.stateStore.read(), true, true);
+			await this.applyState(await this.stateStore.read(), true, force);
 		} catch {
 			this.warnRegistryFailure();
 		}
 	}
 
 	async getDiagnosticText(): Promise<string> {
+		// A standby session never publishes, so its copy of the shared settings
+		// can be stale; show the saved ones.
+		await this.loadSettings();
 		let state: PresenceState;
 		try {
 			state = await this.stateStore.read();
@@ -488,12 +515,9 @@ export class DiscordPresenceManager {
 					this.publisherGeneration,
 					async (assertOwnership) => {
 						const current = await this.stateStore.read();
-						const mainSessions = Object.values(current.sessions).filter(
-							(record) => !isSubagentRecord(record),
-						);
 						if (
 							current.publisherId !== this.sessionId ||
-							mainSessions.length > 1 ||
+							Object.keys(current.sessions).length > 1 ||
 							this.transport !== transport
 						) {
 							return;
@@ -600,7 +624,19 @@ export class DiscordPresenceManager {
 		if (force) this.clearPublishTimer();
 		if (this.presenceDrain) return this.presenceDrain;
 
-		const drain = (async () => {
+		// The drain releases itself the moment its loop ends. Waiting for the
+		// promise callback instead would leave a window where a new update joins
+		// a drain that has already finished, and its caller returns too early.
+		const handle: DrainHandle = { done: false };
+		const drain = this.drainPresence(handle);
+		handle.drain = drain;
+		this.presenceQueue = drain;
+		if (!handle.done) this.presenceDrain = drain;
+		return drain;
+	}
+
+	private async drainPresence(handle: DrainHandle): Promise<void> {
+		try {
 			while (this.pendingPresenceState && !this.disposed && this.publisher) {
 				const now = this.now();
 				const delay = Math.max(
@@ -633,27 +669,11 @@ export class DiscordPresenceManager {
 					// Presence failures are deliberately non-fatal to Pi.
 				}
 			}
-		})();
-		this.presenceDrain = drain;
-		this.presenceQueue = drain;
-		void drain.then(
-			() => {
-				if (this.presenceDrain !== drain) return;
-				this.presenceDrain = undefined;
-				if (
-					this.pendingPresenceState &&
-					!this.publishThrottleTimer &&
-					!this.disposed &&
-					this.publisher
-				) {
-					void this.enqueuePresencePublish(this.pendingPresenceState);
-				}
-			},
-			() => {
-				if (this.presenceDrain === drain) this.presenceDrain = undefined;
-			},
-		);
-		return drain;
+		} finally {
+			// Synchronous with the loop's last check, so no update can slip in.
+			handle.done = true;
+			if (handle.drain && this.presenceDrain === handle.drain) this.presenceDrain = undefined;
+		}
 	}
 
 	private clearPublishTimer(): void {
@@ -661,21 +681,67 @@ export class DiscordPresenceManager {
 		this.publishThrottleTimer = undefined;
 	}
 
+	/** Apply the shared settings, if this manager can read them. */
+	private async loadSettings(): Promise<void> {
+		if (!this.readSettings) return;
+		let settings: PresenceSettings;
+		try {
+			settings = await this.readSettings();
+		} catch {
+			return;
+		}
+		if (settings.enabled !== undefined) this.presenceEnabled = settings.enabled;
+		if (settings.privacyMode !== undefined) this.privacyMode = settings.privacyMode;
+		if (settings.showCost !== undefined) this.showCost = settings.showCost;
+		if (settings.enableButtons !== undefined) this.enableButtons = settings.enableButtons;
+	}
+
+	/**
+	 * Presence was switched off in some session while this one publishes:
+	 * clear what Discord shows and drop the connection, but stay registered so
+	 * switching it back on resumes publishing.
+	 */
+	private async suspendWhileDisabled(state: PresenceState): Promise<void> {
+		this.status = "disabled";
+		this.clearRetryTimer();
+		const transport = this.transport;
+		if (!transport) return;
+		try {
+			await this.stateStore.withPublisherLock(
+				this.sessionId,
+				state.publisherGeneration,
+				async (assertOwnership) => {
+					if (this.transport !== transport || !transport.isConnected()) return;
+					await assertOwnership();
+					await awaitWithTimeout(transport.clearActivity(), RPC_WRITE_TIMEOUT_MS);
+				},
+			);
+		} catch {
+			// Closing the connection below clears the presence as well.
+		}
+		await this.closeTransport(transport);
+	}
+
 	private async publish(state: PresenceState): Promise<void> {
 		if (!this.started || this.disposed || !this.publisher) return;
+		await this.loadSettings();
+		if (!this.presenceEnabled) {
+			await this.suspendWhileDisabled(state);
+			return;
+		}
 		if (!(await this.ensureConnected())) return;
 		if (!this.started || this.disposed || !this.publisher) return;
 		const transport = this.transport;
 		if (!transport?.isConnected()) return;
 
-		let didPublish: boolean | undefined;
+		let outcome: PublishOutcome | undefined;
 		let transportFailed = false;
 
 		try {
-			didPublish = await this.stateStore.withPublisherLock(
+			outcome = await this.stateStore.withPublisherLock(
 				this.sessionId,
 				state.publisherGeneration,
-				async (assertOwnership) => {
+				async (assertOwnership): Promise<PublishOutcome> => {
 					if (
 						!this.started ||
 						this.disposed ||
@@ -683,13 +749,9 @@ export class DiscordPresenceManager {
 						this.transport !== transport ||
 						!transport.isConnected()
 					) {
-						return false;
+						return "skipped";
 					}
 					await assertOwnership();
-					if (this.readPrivacyMode) {
-						this.privacyMode = await this.readPrivacyMode();
-						await assertOwnership();
-					}
 					const activity = buildAggregateActivity(state, {
 						privacyMode: this.privacyMode,
 						showCost: this.showCost,
@@ -703,32 +765,29 @@ export class DiscordPresenceManager {
 						isActivityEqual(this.lastPublishedActivity, activity) &&
 						this.now() - this.lastPublishTime < PRESENCE_REASSERT_INTERVAL_MS
 					) {
-						return true;
+						return "published";
 					}
 					const sendActivity = async (): Promise<void> => {
 						await awaitWithTimeout(transport.setActivity(activity), RPC_WRITE_TIMEOUT_MS);
 					};
 
-					const deferRateLimit = (): void => {
+					const deferPublish = (backoffMs: number): PublishOutcome => {
 						this.consecutiveRateLimits += 1;
 						this.rateLimitBackoffUntil =
 							this.now() +
-							Math.min(RETRY_CAP_MS, RATE_LIMIT_BACKOFF_MS * 2 ** (this.consecutiveRateLimits - 1));
+							Math.min(RETRY_CAP_MS, backoffMs * 2 ** (this.consecutiveRateLimits - 1));
 						// Do not replace a newer update received while this RPC was pending.
 						this.pendingPresenceState ??= state;
+						return "deferred";
 					};
 
 					try {
 						await sendActivity();
 					} catch (transportErr) {
-						if (isRateLimitError(transportErr)) {
-							deferRateLimit();
-							return true;
-						}
+						if (isRateLimitError(transportErr)) return deferPublish(RATE_LIMIT_BACKOFF_MS);
 
 						// A connected transport can recover from a transient write error
-						// without paying a reconnect delay. Retry once; persistent failures
-						// still take the normal unavailable path below.
+						// without paying a reconnect delay. Retry once.
 						if (!transport.isConnected()) {
 							transportFailed = true;
 							throw transportErr;
@@ -737,19 +796,27 @@ export class DiscordPresenceManager {
 						try {
 							await sendActivity();
 						} catch (retryErr) {
-							if (isRateLimitError(retryErr)) {
-								deferRateLimit();
-								return true;
+							if (isRateLimitError(retryErr)) return deferPublish(RATE_LIMIT_BACKOFF_MS);
+							if (!transport.isConnected()) {
+								transportFailed = true;
+								throw retryErr;
 							}
-							transportFailed = true;
-							throw retryErr;
+							// Still connected: Discord refused this activity (for example
+							// a bad custom image). Reconnecting would not help; back off.
+							if (!this.rejectionWarningShown) {
+								const message = retryErr instanceof Error ? retryErr.message : String(retryErr);
+								this.logger(`[discord-presence] Discord rejected the presence: ${message}`);
+								this.rejectionWarningShown = true;
+							}
+							return deferPublish(this.retryBaseMs);
 						}
 					}
 
 					this.lastPublishedActivity = activity;
 					this.lastPublishTime = this.now();
 					this.consecutiveRateLimits = 0;
-					return true;
+					this.rejectionWarningShown = false;
+					return "published";
 				},
 			);
 		} catch (error) {
@@ -765,11 +832,16 @@ export class DiscordPresenceManager {
 			return;
 		}
 
-		if (didPublish) {
+		if (outcome === "published") {
 			this.status = "connected";
 			this.retryAttempt = 0;
 			this.outageWarningShown = false;
 			this.clearRetryTimer();
+		} else if (outcome === "deferred" && !transport.isConnected()) {
+			// Discord closed the socket (for example close code 4002, rate
+			// limited): that is an outage, not a publish. Keep its reconnect
+			// backoff rather than resetting it.
+			await this.handleUnavailable(transport);
 		}
 	}
 

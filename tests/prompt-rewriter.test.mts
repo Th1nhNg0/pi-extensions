@@ -7,12 +7,14 @@ import type {
 	ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import promptRewriter, {
+	assistantText,
 	buildUserContent,
 	excerptRecentContext,
 	formatHelp,
 	formatLastRewrite,
+	isEscapePress,
 	missingProtectedTokens,
-	normalizePrefs,
+	modelRefCandidates,
 	normalizeThinking,
 	normalizeTimeout,
 	parseModelRef,
@@ -21,7 +23,9 @@ import promptRewriter, {
 	readEnv,
 	resolvePrefs,
 	REWRITER_SYSTEM_PROMPT,
+	rewriteMaxTokens,
 	sanitizeRewrite,
+	storedPrefs,
 } from "../extensions/prompt-rewriter.ts";
 
 const START = 1_800_000_000_000;
@@ -40,9 +44,11 @@ interface HarnessOptions {
 	branch?: unknown[];
 	hasUI?: boolean;
 	mode?: "tui" | "rpc" | "json" | "print";
-	findModel?: boolean;
+	/** false: no model exists; a function: only the refs it accepts exist. */
+	findModel?: boolean | ((provider: string, modelId: string) => boolean);
 	hasAuth?: boolean;
-	streamApi?: "streamSimple" | "complete" | "none";
+	/** Models the menu lists as available. */
+	available?: Array<{ provider: string; id: string; name: string; label?: string }>;
 	/** What the rewrite model replies with, or a function of the request. */
 	reply?: string | ((request: string) => string);
 	/** Override the whole model call, e.g. to hang or fail. */
@@ -140,20 +146,22 @@ function harness(t: TestContext, options: HarnessOptions = {}) {
 		});
 	};
 
+	const streamedModels: unknown[] = [];
 	const registry: Record<string, unknown> = {
-		find: (provider: string, modelId: string) =>
-			options.findModel === false ? undefined : { provider, id: modelId },
+		find: (provider: string, modelId: string) => {
+			const exists =
+				typeof options.findModel === "function"
+					? options.findModel(provider, modelId)
+					: options.findModel !== false;
+			return exists ? { provider, id: modelId } : undefined;
+		},
 		hasConfiguredAuth: () => options.hasAuth ?? true,
+		getAvailable: () => options.available ?? [],
+		streamSimple: (model: unknown, context: never, streamOptions: never) => {
+			streamedModels.push(model);
+			return { result: () => callModel(context, streamOptions) };
+		},
 	};
-	if (options.streamApi !== "complete" && options.streamApi !== "none") {
-		registry.streamSimple = (_model: unknown, context: never, streamOptions: never) => ({
-			result: () => callModel(context, streamOptions),
-		});
-	}
-	if (options.streamApi !== "streamSimple" && options.streamApi !== "none") {
-		registry.complete = (_model: unknown, context: never, streamOptions: never) =>
-			callModel(context, streamOptions);
-	}
 
 	const inputHandlers = new Set<(data: string) => { consume?: boolean } | undefined>();
 	const ctx = {
@@ -188,6 +196,16 @@ function harness(t: TestContext, options: HarnessOptions = {}) {
 			},
 		},
 	} as unknown as ExtensionCommandContext;
+	// After /new, /resume, a fork or a reload Pi invalidates the old context:
+	// every call on it throws.
+	let stale = false;
+	const liveUi = (ctx as unknown as { ui: Record<string, unknown> }).ui;
+	(ctx as unknown as { ui: unknown }).ui = new Proxy(liveUi, {
+		get(target, key) {
+			if (stale) throw new Error("This extension ctx is stale after session replacement");
+			return target[key as string];
+		},
+	});
 
 	const events = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
 	const commands = new Map<
@@ -226,8 +244,13 @@ function harness(t: TestContext, options: HarnessOptions = {}) {
 			return prefSaves;
 		},
 		requests,
+		streamedModels,
 		events,
 		commands,
+		/** Make every UI call on the context throw, as Pi does after session replacement. */
+		invalidate() {
+			stale = true;
+		},
 		setEditorText(text: string) {
 			editorText = text;
 		},
@@ -283,18 +306,21 @@ const ROUGH_PROMPT = "make the auth flow better";
 // Pure helpers
 // ---------------------------------------------------------------------------
 
-test("normalizePrefs falls back to defaults and validates what it reads", () => {
-	assert.deepEqual(normalizePrefs(undefined), { model: null, context: true });
-	assert.deepEqual(normalizePrefs({ model: "openai/gpt-5.2", context: false }), {
+test("a prefs file yields only the valid settings it holds", () => {
+	assert.deepEqual(storedPrefs(undefined), {});
+	assert.deepEqual(storedPrefs({ model: "openai/gpt-5.2", context: false }), {
 		model: "openai/gpt-5.2",
 		context: false,
 	});
+	assert.deepEqual(storedPrefs({ model: null }), { model: null });
 	// Bad values are dropped, never trusted.
-	assert.deepEqual(normalizePrefs({ model: "not-a-ref", context: 3 }), {
+	assert.deepEqual(storedPrefs({ model: "not-a-ref", context: 3 }), {});
+	assert.deepEqual(storedPrefs("nope"), {});
+	assert.deepEqual(resolvePrefs(undefined, {}), { model: null, context: true });
+	assert.deepEqual(resolvePrefs({ model: "not-a-ref", context: 3 }, {}), {
 		model: null,
 		context: true,
 	});
-	assert.deepEqual(normalizePrefs("nope"), { model: null, context: true });
 });
 
 test("stored settings win; env values seed unset settings", () => {
@@ -323,7 +349,10 @@ test("stored settings win; env values seed unset settings", () => {
 
 test("env parsers reject junk", () => {
 	assert.equal(normalizeThinking("MINIMAL"), "minimal");
-	assert.equal(normalizeThinking("off"), "default");
+	assert.equal(normalizeThinking("off"), "off");
+	// "default" was the old name, and always meant no thinking.
+	assert.equal(normalizeThinking("default"), "off");
+	assert.equal(normalizeThinking("none"), "off");
 	assert.equal(normalizeThinking("extreme"), undefined);
 	assert.equal(normalizeTimeout("250"), 1000);
 	assert.equal(normalizeTimeout("0"), undefined);
@@ -342,6 +371,18 @@ test("parseModelRef splits provider and model only once", () => {
 	assert.equal(parseModelRef("provider/"), undefined);
 });
 
+test("model references try every split, since provider and model ids may hold slashes", () => {
+	assert.deepEqual(modelRefCandidates("openrouter/anthropic/claude"), [
+		{ provider: "openrouter", modelId: "anthropic/claude" },
+		{ provider: "openrouter/anthropic", modelId: "claude" },
+	]);
+	assert.deepEqual(modelRefCandidates("gpt-5"), []);
+	assert.deepEqual(modelRefCandidates("a//b"), [
+		{ provider: "a", modelId: "/b" },
+		{ provider: "a/", modelId: "b" },
+	]);
+});
+
 test("protected tokens cover the things a rewrite must not touch", () => {
 	const tokens = protectedTokens(
 		"fix `parseRewriteArgs` in src/core/model-registry.ts, run `npm test -- --watch`, set PI_REWRITE_TIMEOUT_MS=5000, and check readThroughput in BadgeState",
@@ -353,6 +394,21 @@ test("protected tokens cover the things a rewrite must not touch", () => {
 	assert.ok(tokens.includes("readThroughput"));
 	assert.ok(tokens.includes("BadgeState"));
 	assert.equal(protectedTokens("either/or and/or he/she").includes("and/or"), false);
+	// Plain word pairs and dates are prose, not paths.
+	assert.deepEqual(protectedTokens("support read/write and client/server on 12/25"), []);
+	for (const path of ["./build", "~/notes", "@scope/pkg", "v1/users", "src/lib/util", "a-b/c"]) {
+		assert.deepEqual(protectedTokens(`look at ${path} first`), [path], path);
+	}
+	assert.deepEqual(protectedTokens("see src/a.ts."), ["src/a.ts"]);
+	// Sentence punctuation and quotes after a URL are not part of it.
+	for (const text of [
+		"see https://github.com/acme/app/issues/12.",
+		'open "https://github.com/acme/app/issues/12"',
+		"(https://github.com/acme/app/issues/12)",
+		"https://github.com/acme/app/issues/12, then fix it",
+	]) {
+		assert.deepEqual(protectedTokens(text), ["https://github.com/acme/app/issues/12"], text);
+	}
 	assert.deepEqual(missingProtectedTokens("edit src/a.ts", "edit src/b.ts"), ["src/a.ts"]);
 	assert.deepEqual(missingProtectedTokens("edit src/a.ts", "edit src/a.ts now"), []);
 });
@@ -406,6 +462,109 @@ test("sanitizeRewrite strips wrappers and rejects unsafe output", () => {
 		ok: false,
 		reason: "answered instead of rewriting",
 	});
+});
+
+test("sanitizeRewrite accepts faithful rewrites the old checks rejected", () => {
+	const url = sanitizeRewrite(
+		"look at https://github.com/acme/app/issues/12. it is broken",
+		"Fix the bug reported in https://github.com/acme/app/issues/12",
+	);
+	assert.equal(url.ok, true);
+	const words = sanitizeRewrite("make read/write faster", "Speed up read and write operations.");
+	assert.equal(words.ok, true);
+
+	// A prompt that is one fenced block keeps its fence; an echo is "unchanged".
+	const fenced = "```\nTypeError: x is undefined\n    at main (src/app.ts:3)\n```";
+	assert.deepEqual(sanitizeRewrite(fenced, fenced), { ok: true, text: fenced, changed: false });
+	const explained = sanitizeRewrite(fenced, `Fix this error:\n\n${fenced}`);
+	assert.equal(explained.ok, true);
+	assert.equal(
+		sanitizeRewrite(fenced, "TypeError: x is undefined at main (src/app.ts:3)").ok,
+		false,
+	);
+});
+
+test("sanitizeRewrite strips the chatter models wrap around a rewrite", () => {
+	for (const raw of [
+		"**Rewritten prompt:**\n\nImprove the button contrast.",
+		"**Rewritten prompt**: Improve the button contrast.",
+		"## Rewritten Prompt\n\nImprove the button contrast.",
+		"<request>\nImprove the button contrast.\n</request>",
+		'"Improve the button contrast."',
+		"\u201cImprove the button contrast.\u201d",
+		"Rewritten prompt:\n```\nImprove the button contrast.\n```",
+	]) {
+		const outcome = sanitizeRewrite("make the button better", raw);
+		assert.deepEqual(
+			outcome,
+			{ ok: true, text: "Improve the button contrast.", changed: true },
+			JSON.stringify(raw),
+		);
+	}
+	// Quotes inside the text mean it is not one quotation.
+	const quoted = sanitizeRewrite("rename it", '"old" becomes "new"');
+	assert.equal(quoted.ok && quoted.text, '"old" becomes "new"');
+	// What the original itself starts with is the prompt, not a wrapper.
+	const labelled = sanitizeRewrite("Updated: the config loader", "Updated: the config loader");
+	assert.deepEqual(labelled, { ok: true, text: "Updated: the config loader", changed: false });
+	const quote = '"Make it pop" is all the client said';
+	assert.deepEqual(sanitizeRewrite(quote, quote), { ok: true, text: quote, changed: false });
+});
+
+test("commentary blocks are not part of the rewrite", () => {
+	const commentary = JSON.stringify({ v: 1, id: "msg_1", phase: "commentary" });
+	const final = JSON.stringify({ v: 1, id: "msg_2", phase: "final_answer" });
+	assert.equal(
+		assistantText({
+			content: [
+				{ type: "text", text: "Let me rewrite that.", textSignature: commentary },
+				{ type: "thinking", thinking: "hmm" },
+				{ type: "text", text: "Improve the auth flow.", textSignature: final },
+			],
+		}),
+		"Improve the auth flow.",
+	);
+	assert.equal(
+		assistantText({ content: [{ type: "text", text: "Plain.", textSignature: "sig-opaque" }] }),
+		"Plain.",
+	);
+});
+
+test("the output cap fits the longest accepted rewrite plus the thinking budget", () => {
+	// 400 characters minimum, at two characters a token, plus a margin.
+	assert.equal(rewriteMaxTokens(20, "off"), 456);
+	assert.equal(rewriteMaxTokens(20, "minimal"), 456 + 1024);
+	// A 12k-character prompt may come back up to three times as long.
+	assert.equal(rewriteMaxTokens(12_000, undefined), 18_256);
+	assert.equal(rewriteMaxTokens(12_000, "high"), 18_256 + 16_384);
+	// The model's own output limit wins.
+	assert.equal(rewriteMaxTokens(12_000, "high", 8_192), 8_192);
+});
+
+test("Esc is recognized in every encoding Pi's terminals send", () => {
+	for (const data of [
+		"\x1b",
+		"\x1b[27u",
+		"\x1b[27;1u",
+		"\x1b[27;1:1u",
+		"\x1b[27;1:2u",
+		"\x1b[27;65u", // Caps Lock on
+		"\x1b[27;129:1u", // Num Lock on
+		"\x1b[27;1;27~",
+	]) {
+		assert.equal(isEscapePress(data), true, JSON.stringify(data));
+	}
+	for (const data of [
+		"\x1b[27;1:3u", // release
+		"\x1b[27;5u", // Ctrl+Esc
+		"\x1b[27;2;27~", // Shift+Esc
+		"\x1b[13u",
+		"\x1b[A",
+		"a",
+		"\x1b\x1b",
+	]) {
+		assert.equal(isEscapePress(data), false, JSON.stringify(data));
+	}
 });
 
 test("conversation excerpts stay small, labelled, and reference-only", () => {
@@ -479,7 +638,12 @@ test("command arguments map to actions", () => {
 	assert.deepEqual(parseRewriteArgs("auto on"), { action: "improve", text: "auto on" });
 	assert.deepEqual(parseRewriteArgs("lang en"), { action: "improve", text: "lang en" });
 	assert.deepEqual(parseRewriteArgs("context"), { action: "context", value: undefined });
-	assert.deepEqual(parseRewriteArgs("model gpt-5"), { action: "model", value: "gpt-5" });
+	// One word that is not a model reference is a prompt: Pi already cleared the editor.
+	assert.deepEqual(parseRewriteArgs("model gpt-5"), { action: "improve", text: "model gpt-5" });
+	assert.deepEqual(parseRewriteArgs("model validation"), {
+		action: "improve",
+		text: "model validation",
+	});
 });
 
 test("parseRewriteArgs keeps prompts that start with a subcommand word", () => {
@@ -517,6 +681,10 @@ test("formatters describe the last outcome and current settings", () => {
 	});
 	assert.ok(unavailable.includes("Reason: timed out"));
 	assert.ok(!unavailable.includes("Rewritten:"));
+
+	const unchanged = formatLastRewrite({ kind: "unchanged", original: ROUGH_PROMPT, at: START });
+	assert.ok(!unchanged.includes("Rewritten:"), "the original is not labelled as a rewrite");
+	assert.match(unchanged, /already clear/);
 
 	const help = formatHelp(
 		{ model: "openai/gpt-5.2", context: false },
@@ -625,19 +793,27 @@ test("a hanging rewrite is abandoned at the timeout", async (t) => {
 	assert.deepEqual(h.editorWrites, [ROUGH_PROMPT]);
 });
 
-test("Esc cancels a running rewrite in the TUI and restores the draft", async (t) => {
-	const h = harness(t, { mode: "tui", streamResult: () => new Promise(() => undefined) });
-	const pending = h.command(ROUGH_PROMPT);
-	await new Promise((resolve) => setImmediate(resolve));
-	assert.match(h.statuses.get("prompt-rewriter") ?? "", /Esc to cancel/);
-	assert.equal(h.press("a"), false, "other keys pass through");
-	assert.equal(h.press("\x1b"), true);
-	await pending;
-	assert.match(h.lastNotification().text, /Rewrite cancelled/);
-	assert.deepEqual(h.editorWrites, [ROUGH_PROMPT]);
-	assert.equal(h.inputListeners, 0, "the Esc listener is removed");
-	assert.equal(h.statuses.get("prompt-rewriter"), undefined);
-});
+for (const [terminal, escKey] of [
+	["a legacy terminal", "\x1b"],
+	["the Kitty keyboard protocol", "\x1b[27u"],
+	["Kitty with event types", "\x1b[27;1:1u"],
+	["xterm modifyOtherKeys", "\x1b[27;1;27~"],
+] as const) {
+	test(`Esc from ${terminal} cancels a running rewrite and restores the draft`, async (t) => {
+		const h = harness(t, { mode: "tui", streamResult: () => new Promise(() => undefined) });
+		const pending = h.command(ROUGH_PROMPT);
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.match(h.statuses.get("prompt-rewriter") ?? "", /Esc to cancel/);
+		assert.equal(h.press("a"), false, "other keys pass through");
+		assert.equal(h.press("\x1b[27;1:3u"), false, "a key release is not a press");
+		assert.equal(h.press(escKey), true);
+		await pending;
+		assert.match(h.lastNotification().text, /Rewrite cancelled/);
+		assert.deepEqual(h.editorWrites, [ROUGH_PROMPT]);
+		assert.equal(h.inputListeners, 0, "the Esc listener is removed");
+		assert.equal(h.statuses.get("prompt-rewriter"), undefined);
+	});
+}
 
 test("a second /rewrite while one is running is refused without losing its draft", async (t) => {
 	let release: (() => void) | undefined;
@@ -665,6 +841,69 @@ test("a second /rewrite while one is running is refused without losing its draft
 	assert.match(h.lastNotification().text, /editor changed.*\/rewrite last/);
 	await h.command("last");
 	assert.match(h.lastNotification().text, /Improve the auth flow\./);
+});
+
+test("a /rewrite Pi queued behind another does not replace the first result", async (t) => {
+	// In the TUI Pi awaits a command, so a second /rewrite typed meanwhile runs
+	// after the first one has filled the editor.
+	const h = harness(t, {
+		mode: "tui",
+		reply: (request) => (request === "first draft" ? "First rewrite." : "Second rewrite."),
+	});
+	await h.command("first draft");
+	assert.equal(h.getEditorText(), "First rewrite.");
+	await h.command("second draft");
+	assert.equal(h.getEditorText(), "First rewrite.", "the first result stays in the editor");
+	assert.deepEqual(h.editorWrites, ["First rewrite."]);
+	assert.match(h.lastNotification().text, /already has text.*\/rewrite last/);
+	await h.command("last");
+	assert.equal(h.editors.at(-1)?.title, "Prompt rewriter — last");
+	assert.match(h.editors.at(-1)?.prefill ?? "", /second draft[\s\S]*Second rewrite\./);
+});
+
+test("a queued /rewrite does not overwrite text typed while the first one ran", async (t) => {
+	let release: () => void = () => {};
+	const gate = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let calls = 0;
+	const h = harness(t, {
+		mode: "tui",
+		streamResult: async () => {
+			calls += 1;
+			if (calls === 1) await gate;
+			return { stopReason: "stop", content: [{ type: "text", text: `Rewrite ${calls}.` }] };
+		},
+	});
+	const first = h.command("first draft");
+	h.setEditorText("my newer draft");
+	release();
+	await first;
+	assert.equal(h.getEditorText(), "my newer draft");
+	await h.command("second draft");
+	assert.equal(h.getEditorText(), "my newer draft");
+	assert.deepEqual(h.editorWrites, []);
+});
+
+test("a session replaced mid-rewrite cancels it and leaves the stale UI alone", async (t) => {
+	let seen: AbortSignal | undefined;
+	const h = harness(t, {
+		mode: "tui",
+		streamResult: () => new Promise(() => undefined),
+	});
+	t.mock.method(h.ctx.modelRegistry, "streamSimple", (_m: unknown, _c: unknown, o: never) => {
+		seen = (o as { signal?: AbortSignal }).signal;
+		return { result: () => new Promise(() => undefined) };
+	});
+	const pending = h.command(ROUGH_PROMPT);
+	await new Promise((resolve) => setImmediate(resolve));
+	await h.fire("session_shutdown", { type: "session_shutdown", reason: "new" });
+	assert.equal(seen?.aborted, true, "the model call is cancelled");
+	h.invalidate();
+	await pending;
+	assert.deepEqual(h.editorWrites, []);
+	assert.deepEqual(h.errors, [], "no stale-context error is raised or logged");
+	assert.equal(h.inputListeners, 0);
 });
 
 for (const result of ["rewritten", "unchanged", "failed", "cancelled", "timed out"] as const) {
@@ -748,10 +987,10 @@ test("auto subcommands are treated as prompt text, not settings", async (t) => {
 // Settings
 // ---------------------------------------------------------------------------
 
-test("settings commands persist and validate their input", async (t) => {
+test("settings commands persist only what the user set", async (t) => {
 	const h = harness(t, { findModel: true });
 	await h.command("context off");
-	assert.deepEqual(h.savedPrefs(), { model: null, context: false });
+	assert.deepEqual(h.savedPrefs(), { context: false });
 	assert.match(h.lastNotification().text, /Rewrite context off/);
 
 	await h.command("model openai/gpt-5.2");
@@ -761,9 +1000,29 @@ test("settings commands persist and validate their input", async (t) => {
 	await h.command("model reset");
 	assert.deepEqual(h.savedPrefs(), { model: null, context: false });
 
+	// Not a model reference: the words are a prompt, so nothing is saved.
 	await h.command("model oops");
-	assert.match(h.lastNotification().text, /Invalid model "oops"/);
-	assert.equal(h.prefSaves, 3, "invalid refs are not persisted");
+	assert.equal(h.prefSaves, 3);
+	assert.equal(extractRequestBlock(h.requests.at(-1)?.userText ?? ""), "model oops");
+});
+
+test("an environment model is not frozen into the prefs file by another setting", async (t) => {
+	const h = harness(t, { env: { PI_REWRITE_MODEL: "openai/gpt-5.2-mini" } });
+	await h.command("context off");
+	assert.deepEqual(h.savedPrefs(), { context: false });
+	await h.command("help");
+	assert.match(h.lastNotification().text, /model: openai\/gpt-5\.2-mini/);
+});
+
+test("a model whose provider id holds a slash is found and saved whole", async (t) => {
+	const h = harness(t, {
+		findModel: (provider, modelId) => provider === "llama/local" && modelId === "qwen",
+		reply: () => "Better prompt.",
+	});
+	await h.command("model llama/local/qwen");
+	assert.deepEqual(h.savedPrefs(), { model: "llama/local/qwen" });
+	await h.command(ROUGH_PROMPT);
+	assert.deepEqual(h.streamedModels.at(-1), { provider: "llama/local", id: "qwen" });
 });
 
 test("an unknown model is rejected before it can be saved", async (t) => {
@@ -793,35 +1052,28 @@ test("shutdown clears the transient status", async (t) => {
 });
 
 // ---------------------------------------------------------------------------
-// Registry compatibility
+// Model call
 // ---------------------------------------------------------------------------
 
-test("a missing stream API is reported instead of throwing", async (t) => {
-	t.mock.timers.enable({ apis: ["setTimeout"], now: START });
-	const timeout = t.mock.method(globalThis, "setTimeout");
-	const h = harness(t, { streamApi: "none" });
+test("rewrites stream through the model registry with a sized output cap", async (t) => {
+	const h = harness(t, { reply: () => "Streamed." });
 	await h.command(ROUGH_PROMPT);
-	assert.match(h.lastNotification().text, /cannot run requests/);
-	assert.equal(timeout.mock.callCount(), 0, "unsupported registries must not leave a timer behind");
+	assert.deepEqual(h.editorWrites, ["Streamed."]);
+	assert.deepEqual(h.streamedModels, [{ provider: "anthropic", id: "claude-sonnet-4-5" }]);
+	assert.equal(h.requests[0].options.reasoning, "minimal");
+	assert.equal(h.requests[0].options.maxTokens, rewriteMaxTokens(ROUGH_PROMPT.length, "minimal"));
 });
 
-test("the registry bridge prefers streamSimple and falls back to complete", async (t) => {
-	const streaming = harness(t, { streamApi: "streamSimple", reply: () => "Streamed." });
-	await streaming.command(ROUGH_PROMPT);
-	assert.deepEqual(streaming.editorWrites, ["Streamed."]);
-	assert.equal(streaming.requests[0].options.reasoning, "minimal");
-
-	const completing = harness(t, { streamApi: "complete", reply: () => "Completed prompt." });
-	await completing.command(ROUGH_PROMPT);
-	assert.deepEqual(completing.editorWrites, ["Completed prompt."]);
-	assert.equal(completing.requests[0].options.reasoning, undefined);
-});
-
-test("thinking can be handed to the provider default", async (t) => {
-	const h = harness(t, { env: { PI_REWRITE_THINKING: "default" }, reply: () => "Better prompt." });
-	await h.command(ROUGH_PROMPT);
-	assert.equal(h.requests[0].options.reasoning, undefined);
-});
+for (const value of ["off", "default"]) {
+	test(`PI_REWRITE_THINKING=${value} turns thinking off`, async (t) => {
+		const h = harness(t, { env: { PI_REWRITE_THINKING: value }, reply: () => "Better prompt." });
+		await h.command(ROUGH_PROMPT);
+		assert.equal(h.requests[0].options.reasoning, undefined);
+		assert.equal(h.requests[0].options.maxTokens, rewriteMaxTokens(ROUGH_PROMPT.length, "off"));
+		await h.command("help");
+		assert.match(h.lastNotification().text, /thinking: off/);
+	});
+}
 
 test("conversation context is only sent when it is enabled", async (t) => {
 	const branch = [

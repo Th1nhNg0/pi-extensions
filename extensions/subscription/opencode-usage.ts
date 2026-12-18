@@ -1,5 +1,5 @@
 /** OpenCode Go: usage response mapping, window labels, and the provider config. */
-import { USAGE_CREDENTIAL_ENV, resolveApiKey } from "./credentials.ts";
+import { resolveUsageKey } from "./credentials.ts";
 import { fetchJson } from "./http.ts";
 import type { PolledProviderCfg } from "./provider-config.ts";
 import { joinParts, labeledWindow } from "./rendering.ts";
@@ -13,7 +13,7 @@ const OPENCODE_WINDOW_LABELS = {
 	monthly: "M",
 } as const;
 
-export interface OpenCodeUsageResponse {
+interface OpenCodeUsageResponse {
 	usage?: Record<
 		string,
 		{
@@ -45,8 +45,8 @@ function parseOpenCodeUsage(json: OpenCodeUsageResponse): UsageData {
 /** OpenCode Go: rolling / weekly / monthly usage windows. */
 export const opencodeCfg: PolledProviderCfg = {
 	id: "opencode-go",
-	async fetchUsage(signal?: AbortSignal) {
-		const key = resolveApiKey("opencode-go", USAGE_CREDENTIAL_ENV["opencode-go"]);
+	async fetchUsage(signal, credentials) {
+		const key = await resolveUsageKey(credentials, "opencode-go");
 		const json = await fetchJson<OpenCodeUsageResponse>(
 			"https://opencode.ai/zen/go/v1/usage",
 			{ headers: { Authorization: `Bearer ${key}` } },

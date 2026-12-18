@@ -110,17 +110,42 @@ function normalizeDiskCache(value: unknown): DiskCache {
 let diskCacheSnapshot: DiskCache = {};
 let diskCacheWriteQueue: Promise<void> = Promise.resolve();
 
-export async function loadDiskCache(): Promise<DiskCache> {
+/** The cache file as it is now, or undefined when it is missing, unreadable or half-written. */
+async function readDiskCache(): Promise<DiskCache | undefined> {
 	try {
 		const raw = await fs.promises.readFile(getCacheFile(), "utf8");
-		diskCacheSnapshot = normalizeDiskCache(JSON.parse(raw) as unknown);
+		return normalizeDiskCache(JSON.parse(raw) as unknown);
 	} catch {
-		// Keep the last valid snapshot during a partial read or file collision.
+		return undefined;
 	}
+}
+
+export async function loadDiskCache(): Promise<DiskCache> {
+	// Keep the last valid snapshot during a partial read or file collision.
+	diskCacheSnapshot = (await readDiskCache()) ?? diskCacheSnapshot;
 	return diskCacheSnapshot;
 }
 
-export async function saveDiskCache(providerId: string, data: UsageData): Promise<void> {
+/** Per provider, the newer of two cache records. */
+function mergeNewest(a: DiskCache, b: DiskCache): DiskCache {
+	const merged: DiskCache = { ...a };
+	for (const [providerId, record] of Object.entries(b)) {
+		const current = merged[providerId];
+		if (!current || record.fetchedAt > current.fetchedAt) merged[providerId] = record;
+	}
+	return merged;
+}
+
+/**
+ * Store one provider's usage, stamped `fetchedAt`. The file is re-read right
+ * before the write and merged entry by entry, newest first, so another Pi
+ * process's newer records survive and a failed read never rolls them back.
+ */
+export async function saveDiskCache(
+	providerId: string,
+	data: UsageData,
+	fetchedAt = Date.now(),
+): Promise<void> {
 	const previous = diskCacheWriteQueue;
 	const operation = (async () => {
 		try {
@@ -128,13 +153,11 @@ export async function saveDiskCache(providerId: string, data: UsageData): Promis
 		} catch {
 			// A failed write must not block later cache updates.
 		}
-		const existing = await loadDiskCache();
-		existing[providerId] = {
-			data: normalizeUsageData(data) ?? data,
-			fetchedAt: Date.now(),
-		};
-		await writeTextFileAtomic(getCacheFile(), JSON.stringify(existing, null, 2));
-		diskCacheSnapshot = existing;
+		const onDisk = await readDiskCache();
+		const next = mergeNewest(diskCacheSnapshot, onDisk ?? {});
+		next[providerId] = { data: normalizeUsageData(data) ?? data, fetchedAt };
+		await writeTextFileAtomic(getCacheFile(), JSON.stringify(next, null, 2));
+		diskCacheSnapshot = next;
 	})();
 	diskCacheWriteQueue = operation.then(
 		() => undefined,

@@ -1,20 +1,18 @@
-/** Stored provider credential reading and missing-credential classification. */
-import fs from "node:fs";
-import { agentFilePath } from "../shared/command-kit.ts";
+/**
+ * Usage-provider credentials, resolved through Pi's model registry so they
+ * match what Pi itself sends: `!command` and `$VAR` keys, a stored credential
+ * winning over the environment, and OAuth tokens refreshed before they expire.
+ */
 
-interface ApiKeyCredential {
-	type: "api_key";
-	key: string;
+/** The slice of Pi's `ModelRegistry` this extension reads credentials from. */
+export interface CredentialSource {
+	/** Resolve the provider's request auth; rejects when a stored key or OAuth refresh fails. */
+	getProviderAuth(provider: string): Promise<{ auth: { apiKey?: string } } | undefined>;
+	/** Whether the provider has a working credential, without resolving it. */
+	getProviderAuthStatus(provider: string): { configured: boolean };
+	/** Whether the provider's credential is an OAuth login. */
+	isUsingOAuth(model: { provider: string }): boolean;
 }
-
-interface OAuthCredential {
-	type: "oauth";
-	access: string;
-	refresh?: string;
-	expires?: number;
-}
-
-export type StoredCredential = ApiKeyCredential | OAuthCredential;
 
 /**
  * Thrown when no usable credential (API key or OAuth token) exists for the
@@ -25,19 +23,6 @@ export class MissingCredentialError extends Error {
 	constructor(message: string) {
 		super(message);
 		this.name = "MissingCredentialError";
-	}
-}
-
-export function readStoredCredential(
-	providerId: string,
-	authPath = agentFilePath("auth.json"),
-): StoredCredential | undefined {
-	try {
-		const raw = fs.readFileSync(authPath, "utf8");
-		const data = JSON.parse(raw) as Record<string, StoredCredential>;
-		return data?.[providerId];
-	} catch {
-		return undefined;
 	}
 }
 
@@ -54,47 +39,54 @@ export function envValue(
 }
 
 /**
- * An API key from the first set env variable, else the provider's stored
- * `api_key` credential. Throws MissingCredentialError when neither exists.
+ * Codex access-token variables Pi does not read itself. They are a fallback,
+ * used only when Pi has no `openai-codex` login.
  */
-export function resolveApiKey(
+export const CODEX_TOKEN_ENV = [
+	"OPENAI_CODEX_TOKEN",
+	"CODEX_ACCESS_TOKEN",
+	"CHATGPT_ACCESS_TOKEN",
+] as const;
+
+/** How to configure each polled provider, named in the "no key" message. */
+const CREDENTIAL_HINTS: Readonly<Record<string, string>> = {
+	"opencode-go": "/login opencode-go or OPENCODE_API_KEY",
+	deepseek: "/login deepseek or DEEPSEEK_API_KEY",
+	"openai-codex": `/login openai-codex or ${CODEX_TOKEN_ENV.join(" / ")}`,
+};
+
+/**
+ * The provider's API key or OAuth access token as Pi resolves it, then the
+ * given fallback variables. Throws MissingCredentialError when neither has
+ * one; a stored credential that fails to resolve rejects with Pi's error.
+ */
+export async function resolveUsageKey(
+	source: CredentialSource | undefined,
 	providerId: string,
-	envNames: readonly string[],
+	fallbackEnv: readonly string[] = [],
 	env: NodeJS.ProcessEnv = process.env,
-): string {
-	const fromEnv = envValue(envNames, env);
-	if (fromEnv) return fromEnv;
-	const cred = readStoredCredential(providerId);
-	if (cred?.type === "api_key" && cred.key) return cred.key;
-	throw new MissingCredentialError(`no API key (${envNames.join(" / ")} or auth.json)`);
+): Promise<string> {
+	const resolved = source ? await source.getProviderAuth(providerId) : undefined;
+	const key = resolved?.auth.apiKey?.trim() || envValue(fallbackEnv, env);
+	if (key) return key;
+	const hint = CREDENTIAL_HINTS[providerId];
+	throw new MissingCredentialError(`no credential for ${providerId}${hint ? ` (${hint})` : ""}`);
 }
 
-/** Environment variables each usage provider reads its credential from, in priority order. */
-export const USAGE_CREDENTIAL_ENV = {
-	"opencode-go": ["OPENCODE_API_KEY"],
-	deepseek: ["DEEPSEEK_API_KEY"],
-	"openai-codex": ["OPENAI_CODEX_TOKEN", "CODEX_ACCESS_TOKEN", "CHATGPT_ACCESS_TOKEN"],
-} as const satisfies Record<string, readonly string[]>;
-
 /** Whether a usage provider has credentials configured, without making a request. */
-export function hasUsageCredential(providerId: string): boolean {
-	// The unified OpenAI provider also supports API keys, which are not ChatGPT plans.
-	// Its new OAuth grant must stay separate from the legacy Codex token/env aliases.
-	if (providerId === "openai") {
-		const credential = readStoredCredential(providerId);
-		return (
-			credential?.type === "oauth" &&
-			typeof credential.access === "string" &&
-			Boolean(credential.access.trim())
-		);
+export function hasUsageCredential(
+	source: CredentialSource | undefined,
+	providerId: string,
+	env: NodeJS.ProcessEnv = process.env,
+): boolean {
+	if (providerId === "openai-codex" && envValue(CODEX_TOKEN_ENV, env)) return true;
+	if (!source || !(providerId in CREDENTIAL_HINTS || providerId === "openai")) return false;
+	try {
+		// The unified OpenAI provider also takes API keys, which are not ChatGPT
+		// plans: only its OAuth login counts.
+		if (providerId === "openai") return source.isUsingOAuth({ provider: providerId });
+		return source.getProviderAuthStatus(providerId).configured;
+	} catch {
+		return false;
 	}
-	const envNames: Record<string, readonly string[]> = USAGE_CREDENTIAL_ENV;
-	const names = envNames[providerId];
-	if (!names) return false;
-	if (envValue(names)) return true;
-	const credential = readStoredCredential(providerId);
-	if (providerId === "openai-codex") {
-		return credential?.type === "oauth" && Boolean(credential.access?.trim());
-	}
-	return credential?.type === "api_key" && Boolean(credential.key?.trim());
 }

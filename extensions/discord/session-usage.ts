@@ -1,10 +1,5 @@
 /** Pi session token/cost accounting and its compact presentation helpers. */
-import {
-	asRecord,
-	emptyUsageTotals,
-	finiteNonNegative,
-	isSubagentRecord,
-} from "./session-state.ts";
+import { asRecord, emptyUsageTotals, finiteNonNegative } from "./session-state.ts";
 import type { SessionRecord, UsageTotals } from "./session-state.ts";
 
 export interface UsageDelta {
@@ -62,6 +57,11 @@ export function mergeUsageTotals(base: UsageTotals, delta: UsageDelta): UsageTot
 	};
 }
 
+/**
+ * Session usage as Pi's `/session` and footer count it: every entry in the
+ * session file (all branches), including `usage` entries that carry no
+ * message, such as idle cache warming and `pi.appendUsage()` records.
+ */
 export function collectUsageFromEntries(entries: readonly unknown[]): UsageTotals {
 	let totals = emptyUsageTotals();
 	for (const entry of entries) {
@@ -69,7 +69,11 @@ export function collectUsageFromEntries(entries: readonly unknown[]): UsageTotal
 		if (!record) continue;
 		let delta: UsageDelta | undefined;
 		if (record.type === "message") delta = extractUsage(record.message);
-		else if (record.type === "compaction" || record.type === "branch_summary") {
+		else if (
+			record.type === "usage" ||
+			record.type === "compaction" ||
+			record.type === "branch_summary"
+		) {
 			delta = extractUsage(record);
 		}
 		if (delta) totals = mergeUsageTotals(totals, delta);
@@ -84,13 +88,13 @@ export interface AggregateSummary {
 	subagentCount?: number;
 }
 
+/** Totals across sessions; callers always pass at least one record. */
 export function summarizeRecords(records: readonly SessionRecord[]): AggregateSummary {
 	const usage = emptyUsageTotals();
 	const projects = new Set<string>();
 	let startTimestamp = Number.POSITIVE_INFINITY;
 	let subagentCount = 0;
 	for (const record of records) {
-		if (isSubagentRecord(record)) continue;
 		projects.add(record.projectName);
 		startTimestamp = Math.min(startTimestamp, record.startedAt);
 		usage.input += record.usage.input;
@@ -99,14 +103,18 @@ export function summarizeRecords(records: readonly SessionRecord[]): AggregateSu
 		usage.cacheWrite += record.usage.cacheWrite;
 		usage.total += record.usage.total;
 		if (record.usage.cost !== undefined) usage.cost = (usage.cost ?? 0) + record.usage.cost;
+		// A session with no usage yet has nothing to price, so it keeps the
+		// combined cost exact.
 		usage.costComplete =
-			usage.costComplete && record.usage.costComplete && record.usage.cost !== undefined;
+			usage.costComplete &&
+			record.usage.costComplete &&
+			(record.usage.cost !== undefined || record.usage.total === 0);
 		subagentCount += record.activeSubagents ?? 0;
 	}
 	return {
 		usage,
 		projectCount: projects.size,
-		startTimestamp: Number.isFinite(startTimestamp) ? startTimestamp : Date.now(),
+		startTimestamp,
 		subagentCount,
 	};
 }

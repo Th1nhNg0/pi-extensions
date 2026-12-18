@@ -78,10 +78,13 @@ function localClock(ms: number, referenceDay: number): string {
 	return `${hh}:${mm}${suffix}`;
 }
 
-/** Format an absolute window as a local `HH:MM–HH:MM` range. */
-export function formatLocalTimeRange(startMs: number, endMs: number, now = Date.now()): string {
-	const referenceDay = localDayIndex(now);
+function localRange(startMs: number, endMs: number, referenceDay: number): string {
 	return `${localClock(startMs, referenceDay)}–${localClock(endMs, referenceDay)}`;
+}
+
+/** Format an absolute window as a local `HH:MM–HH:MM` range, suffixed relative to `now`'s local day. */
+export function formatLocalTimeRange(startMs: number, endMs: number, now = Date.now()): string {
+	return localRange(startMs, endMs, localDayIndex(now));
 }
 
 /** `HH:MM` for a UTC minutes-from-midnight value. */
@@ -107,11 +110,17 @@ function deepSeekWindowAnchor(now: number): number {
 	return today;
 }
 
-/** Both peak windows as local ranges, plus their canonical UTC ranges. */
+/**
+ * Both peak windows as local ranges, plus their canonical UTC ranges. A ` +1`
+ * or ` -1` marks a local edge that falls on the calendar day after or before
+ * the UTC day the windows bill on (`anchor`'s date).
+ */
 export function formatDeepSeekPeakWindows(now = Date.now()): string {
 	const anchor = deepSeekWindowAnchor(now);
+	// UTC midnight as an epoch-day number is that UTC date, comparable with localDayIndex.
+	const billingDay = Math.floor(anchor / 86_400_000);
 	const local = DEEPSEEK_PEAK_WINDOWS.map(([start, end]) =>
-		formatLocalTimeRange(anchor + start * 60_000, anchor + end * 60_000, anchor),
+		localRange(anchor + start * 60_000, anchor + end * 60_000, billingDay),
 	).join(", ");
 	const utc = DEEPSEEK_PEAK_WINDOWS.map(
 		([start, end]) => `${utcClock(start)}–${utcClock(end)} UTC`,
