@@ -36,15 +36,15 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@narumitw/pi-tui-kit": "^0.66.0",
+    "@narumitw/pi-tui-kit": "^0.79.0",
     "@xhayper/discord-rpc": "1.5.1"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.2",
-    "@earendil-works/pi-coding-agent": "^1.4.0",
-    "typescript": "^7.0.2"
+    "@biomejs/biome": "2.6.11",
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "typescript": "^7.1.2"
   }
 }

@@ -317,8 +317,7 @@ const ASSISTANT_VOICE =
 	/^(?:sure|certainly|of course|no problem|got it|understood|here(?:'s| is)|i(?:'ll| will| can| have| would)|let me)\b/i;
 
 export type SanitizeOutcome =
-	| { ok: true; text: string; changed: boolean }
-	| { ok: false; reason: string };
+	{ ok: true; text: string; changed: boolean } | { ok: false; reason: string };
 
 export interface SanitizeOptions {
 	maxGrowthRatio?: number;

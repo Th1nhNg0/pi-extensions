@@ -443,7 +443,7 @@ To reload extensions during an active Pi session:
 
 ## 🛠️ Development
 
-Requires Node.js 22.19+; development checks target Pi 1.4.0. Pi remains a host-provided peer dependency.
+Requires Node.js 22.19+; development checks target Pi 1.10.0. Pi remains a host-provided peer dependency.
 
 ```bash
 npm ci
