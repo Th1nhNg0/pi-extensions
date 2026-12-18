@@ -61,7 +61,7 @@ export function parseSubcommand(args: string): ParsedSubcommand {
 	};
 }
 
-/** `/usage refresh [all|<provider>|active]`, or `/rewrite <prompt>` for bare arguments. */
+/** `/usage refresh [all|<provider>|active]`, or `/cmd <hint>` for a bare spec with a hint. */
 export function usageOf(command: string, spec: CommandSpec): string {
 	if (spec.name.length === 0) {
 		return spec.hint ? `${command} ${spec.hint}` : command;

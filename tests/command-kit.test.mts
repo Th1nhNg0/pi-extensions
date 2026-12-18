@@ -106,10 +106,7 @@ test("usageOf renders the bare command, enum values, and explicit hints", () => 
 	assert.equal(usageOf("/usage", SPECS[0]), "/usage");
 	assert.equal(usageOf("/usage", SPECS[1]), "/usage toggle [bars|percent|off]");
 	assert.equal(usageOf("/usage", SPECS[2]), "/usage refresh [all|<provider>|active]");
-	assert.equal(
-		usageOf("/rewrite", { name: "", description: "", hint: "<prompt>" }),
-		"/rewrite <prompt>",
-	);
+	assert.equal(usageOf("/cmd", { name: "", description: "", hint: "<text>" }), "/cmd <text>");
 });
 
 test("usageLine lists every entry", () => {
