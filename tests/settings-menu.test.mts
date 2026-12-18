@@ -4,7 +4,6 @@ import test, { before, type TestContext } from "node:test";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import discordPresenceExtension from "../extensions/discord-presence.ts";
 import liveThroughput from "../extensions/live-throughput-status.ts";
-import promptRewriter from "../extensions/prompt-rewriter.ts";
 import subscriptionUsage from "../extensions/subscription-usage.ts";
 import { menuSupported } from "../extensions/shared/settings-menu.ts";
 
@@ -180,20 +179,4 @@ test("bare /discord opens the settings menu with every preference", async (t) =>
 	for (const item of settings.items ?? []) {
 		assert.equal(typeof run.definition.actions[item.action ?? ""], "function", item.id);
 	}
-});
-
-test("bare /rewrite opens the settings menu with model and context", async (t) => {
-	const run = await openBareCommand(t, promptRewriter, "rewrite");
-	const settings = run.definition.screens.settings?.({ state: { model: null, context: true } });
-	assert.ok(settings);
-	assert.deepEqual(
-		settings.items?.map((item) => item.id),
-		["model", "context"],
-	);
-	const model = run.definition.screens.model?.({ state: { model: null, models: [] } });
-	assert.ok(model);
-	assert.equal(model.kind, "choice");
-	assert.equal(model.items?.[0]?.id, "session");
-	assert.equal(typeof run.definition.actions["set-context"], "function");
-	assert.equal(typeof run.definition.actions["set-model"], "function");
 });

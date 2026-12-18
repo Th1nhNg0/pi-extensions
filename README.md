@@ -290,73 +290,9 @@ Measured just now
 
 ---
 
-### 4. `prompt-rewriter` (`extensions/prompt-rewriter.ts`)
-
-Rewrites a rough prompt into a precise one **before it is sent**. The rewrite lands back in the editor, so the improved text is simply the message you send: no extra turn, no injected "here is your rewritten prompt" message, and no rewriting chatter left in the conversation.
-
-```text
-draft:  make the auth flow better
-sent:   Improve the auth flow in `src/auth.ts`: refresh the session before it expires,
-        and cover the expired-token path with a test.
-```
-
-#### ⌨️ Flows
-
-| Trigger | Behaviour |
-| :--- | :--- |
-| `/rewrite <prompt>` | Rewrites the given text and loads it into the editor. A prompt may start with a subcommand word (`help me…`, `context menu is broken`, `model the user table…`): it is only read as a subcommand when the rest matches that subcommand's arguments (`model` needs `reset` or a `provider/id`). |
-| `/rewrite last` | Shows the previous rewrite: original, rewritten, or why it was unavailable. |
-
-Rewrites run while the footer shows `✦ rewriting prompt…`; in the TUI, **Esc** cancels. TUI and RPC modes place the result in the editor for review, and if the rewrite is unchanged, rejected, cancelled, or fails, your original draft is put back in the editor instead. A second `/rewrite` while one is running is refused (its draft is also put back); one that Pi queued behind it never replaces the first result or text you typed, and its own result goes to `/rewrite last`; print/JSON modes reject the rewrite before making a model call because there is no editor to review it in. Nothing is sent until you press Enter — the improved prompt is an ordinary user message, with no extra conversation message.
-
-#### 🛡️ What the rewriter may not change
-
-The rewrite is validated before it can replace a prompt:
-
-* Verbatim tokens are compared: file paths, filenames, backticked spans, CLI flags, env vars, `SCREAMING_SNAKE_CASE` constants, `snake_case`/`camelCase`/`PascalCase` identifiers, and URLs must all survive. A word pair such as `read/write` or `12/25` is prose, not a path, and sentence punctuation after a URL is not part of it. A dropped token rejects the rewrite and names what was lost.
-* Code fences must match, and the result may not grow past ~3× the original or shrink below ~⅓.
-* Assistant-voice output (`Sure!`, `Here's …`, `I'll …`) and empty output are rejected.
-* A rewrite that returns the prompt unchanged is reported as *already clear*, and the input text is put back in the editor exactly as typed.
-#### 🧠 The rewrite call
-
-One nested model call with its own system prompt, `cacheRetention: "none"`, a fresh `sessionId`, a `maxTokens` cap sized to the longest accepted rewrite plus the thinking budget, and minimal thinking, so it does not disturb the session's prompt cache or budget. The session model is used by default; `/rewrite model <provider/id>` points it at a cheaper one. Passed to the model: your prompt plus, optionally, the last three conversation messages (truncated) so references like "it" or "that test" still resolve. When the rewritten prompt comes back, no conversation history is rewritten, and nothing about the rewriting reaches the model that acts on it.
-
-#### Commands
-
-| Command | Usage | Description |
-| :--- | :--- | :--- |
-| `/rewrite` | `/rewrite` | Open the interactive settings menu: rewrite model (searchable picker), conversation context, and the last rewrite. |
-| `/rewrite <prompt>` | `/rewrite <prompt>` | Improve the given text and load it into the editor. |
-| `/rewrite model` | `/rewrite model <provider/id>\|reset` | Choose the rewrite model; `reset` returns to the session model. |
-| `/rewrite context` | `/rewrite context [on\|off]` | Include a short recent-conversation excerpt for reference resolution. |
-| `/rewrite last` | `/rewrite last` | Show the last rewrite, or why it was unavailable. |
-| `/rewrite help` | `/rewrite help` | Help plus the current settings. |
-
-#### ⚙️ Configuration & Environment Variables
-
-All variables are optional. Environment values seed the model/context; only settings you change with `/rewrite` are saved, and `PI_REWRITE_MODEL` and `PI_REWRITE_CONTEXT` keep applying to the rest; thinking and timeout are optional launch-time tuning.
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `PI_REWRITE_MODEL` | session model | Seed the rewrite model as `provider/model` until a saved preference exists. |
-| `PI_REWRITE_CONTEXT` | `on` | Seed context handling until a saved preference exists. |
-| `PI_REWRITE_THINKING` | `minimal` | Thinking level for the rewrite: `minimal` … `max`, or `off` for no thinking (`default` is accepted as the old name of `off`). |
-| `PI_REWRITE_TIMEOUT_MS` | `15000` | Rewrite timeout; on expiry the original draft is kept. |
-
-Preferences persist in the Pi agent directory (`~/.pi/agent` by default; honors `PI_CODING_AGENT_DIR`).
-
-#### Limitations
-
-* Each rewrite makes one extra model call only when requested; `/rewrite model` can use a cheaper model.
-* Pass the prompt as command arguments because Pi clears the editor before a command handler runs; the rewrite is loaded into the editor for review and is not sent automatically.
-* Validation catches structural damage (lost tokens, mangled fences, bloat, assistant chatter) but not subtle changes of meaning. `/rewrite last` shows the original next to the rewrite so you can compare before sending.
-* If you edit the TUI draft or submit another `/rewrite` while a rewrite is running, the older result will not overwrite that newer draft. `/rewrite last` retains the full original and result for recovery. RPC clients cannot expose remote typing through Pi's `getEditorText()`, so only newer rewrite commands can be detected there. A `/rewrite` that Pi queued while another ran leaves the editor as it finds it when that holds text.
-
----
-
 ## 🧩 Shared command kit (`extensions/shared/command-kit.ts`)
 
-All four extensions expose one slash command with subcommands, a help screen, and a preferences file. Those four implementations had drifted apart, so the command surface now comes from one shared module.
+All three extensions expose one slash command with subcommands, a help screen, and a preferences file. Their separate implementations had drifted apart, so the command surface now comes from one shared module.
 
 **One table per command drives three surfaces** — the help text, the argument completions, and the `Unknown subcommand` message — so they cannot drift again:
 
@@ -364,13 +300,13 @@ All four extensions expose one slash command with subcommands, a help screen, an
 | :--- | :--- | :--- |
 | Help layout | 3 layouts (bullet lists vs. aligned columns) and 2 display channels | `commandHelp()` through `showHelp()`: always an on-screen notification, never the editor |
 | Unknown subcommand | 3 different wordings, one per extension | `Unknown subcommand "x". Usage: /usage \| toggle [bars\|percent\|off] \| refresh [all\|<provider>\|active] \| help` |
-| Completions | 3 hand-written implementations, none for `/rewrite` | `argumentCompletions()` from the same table, with dynamic values for `/usage refresh` |
+| Completions | 3 hand-written implementations, one command without any | `argumentCompletions()` from the same table, with dynamic values for `/usage refresh` |
 | on/off and enum parsing | the same parse and error message written 3 times | `parseOnOff()`, `parseMode()`, `cycleMode()`, `unknownMode()` |
 | Prefs and data paths | 4 independent implementations and hardcoded agent paths | Shared prefs I/O; prefs, cache, auth lookup, and Discord state all use the Pi agent directory (`PI_CODING_AGENT_DIR` or `~/.pi/agent`), with atomic writes where data is written |
 
 Behaviour changes that came with it:
 
-* Help is always shown as a notification. Longer readouts (`/discord config`, `/rewrite last`) open in the TUI viewer through `showText()`; RPC keeps the notification because `editor` is a blocking dialog there. The `/usage` and `/throughput` subcommand readouts are notifications too, so they stay visible next to the footer they explain; in the TUI the bare commands open the shared settings menu instead (see below).
+* Help is always shown as a notification. Longer readouts (such as `/discord config`) open in the TUI viewer through `showText()`; RPC keeps the notification because `editor` is a blocking dialog there. The `/usage` and `/throughput` subcommand readouts are notifications too, so they stay visible next to the footer they explain; in the TUI the bare commands open the shared settings menu instead (see below).
 * All extension preferences, the usage cache/auth lookup, and Discord's shared state now use `PI_CODING_AGENT_DIR` when set (otherwise `~/.pi/agent`). Preference/state writes are atomic where supported.
 * Usage lines list every subcommand, including `help`: `/usage | toggle [bars|percent|off] | refresh [all|<provider>|active] | help`.
 
@@ -378,7 +314,7 @@ The kit is helpers only — no domain logic, no module state, and no runtime imp
 
 ## 🎛️ Shared settings menus (`extensions/shared/settings-menu.ts`)
 
-Bare `/usage`, `/discord`, `/throughput`, and `/rewrite` open the same interactive TUI menu as bare `/goal`, built from the same `@narumitw/pi-tui-kit` primitives Pi Goal uses: declarative screens, current-value settings rows, standard hints, Esc/Back navigation, and cancellation. Menus open in the TUI only; RPC, print, and JSON keep each command's text readout, exactly like Pi Goal.
+Bare `/usage`, `/discord`, and `/throughput` open the same interactive TUI menu as bare `/goal`, built from the same `@narumitw/pi-tui-kit` primitives Pi Goal uses: declarative screens, current-value settings rows, standard hints, Esc/Back navigation, and cancellation. Menus open in the TUI only; RPC, print, and JSON keep each command's text readout, exactly like Pi Goal.
 
 * Each menu keeps its domain logic in the extension; the shared module owns the capability check, the lazily cached `@narumitw/pi-tui-kit` import, and the `runMenu` error and unsupported-mode handling.
 * The kit (and the Pi TUI it imports) loads on the first menu open, so sessions and `node --test` never pay for the TUI runtime.

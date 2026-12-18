@@ -11,7 +11,6 @@ const DEFAULT_CORES: readonly CoreLoader[] = [
 	{ name: "subscription-usage", load: () => import("./subscription-usage.ts") },
 	{ name: "discord-presence", load: () => import("./discord-presence.ts") },
 	{ name: "live-throughput-status", load: () => import("./live-throughput-status.ts") },
-	{ name: "prompt-rewriter", load: () => import("./prompt-rewriter.ts") },
 ];
 
 /** A core that could not be imported or registered. */
