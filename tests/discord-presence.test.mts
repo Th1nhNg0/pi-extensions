@@ -484,18 +484,10 @@ test("parsePrivacyMode validates input and defaults to strict", () => {
 	assert.equal(PRIVACY_ENV, "PI_DISCORD_PRIVACY");
 });
 
-test("isReasoningSupported identifies models with reasoning support", () => {
+test("isReasoningSupported follows the model's reasoning flag", () => {
 	assert.equal(isReasoningSupported({ reasoning: true }), true);
 	assert.equal(isReasoningSupported({ reasoning: false }), false);
-	assert.equal(isReasoningSupported({ thinkingLevelMap: { high: "high" } }), true);
-	assert.equal(isReasoningSupported({ id: "claude-3-7-sonnet" }), true);
-	assert.equal(isReasoningSupported({ id: "claude-sonnet-4" }), true);
-	assert.equal(isReasoningSupported({ id: "o1-preview" }), true);
-	assert.equal(isReasoningSupported({ id: "o3-mini" }), true);
-	assert.equal(isReasoningSupported({ id: "gemini-2.5-pro" }), true);
-	assert.equal(isReasoningSupported({ id: "deepseek-r1" }), true);
-	assert.equal(isReasoningSupported({ id: "gpt-4o" }), false);
-	assert.equal(isReasoningSupported({ id: "gemini-2.5-flash" }), false);
+	assert.equal(isReasoningSupported({}), false);
 	assert.equal(isReasoningSupported(undefined), false);
 });
 
@@ -509,30 +501,27 @@ test("formatPublicMetrics formats tokens, context percentage, and cost by defaul
 	const context = { tokens: 5000, contextWindow: 128_000, percent: 38.2 };
 
 	// Shows price by default in strict mode
-	assert.equal(formatPublicMetrics(usage, context, "strict"), "42k tok · ctx 38% · $0.84");
+	assert.equal(formatPublicMetrics(usage, context), "42k tok · ctx 38% · $0.84");
 
 	// Shows price by default in project mode
-	assert.equal(formatPublicMetrics(usage, context, "project"), "42k tok · ctx 38% · $0.84");
+	assert.equal(formatPublicMetrics(usage, context), "42k tok · ctx 38% · $0.84");
 
 	// Incomplete cost prefix ~$
 	const incompleteUsage = { ...usage, costComplete: false };
-	assert.equal(
-		formatPublicMetrics(incompleteUsage, context, "project"),
-		"42k tok · ctx 38% · ~$0.84",
-	);
+	assert.equal(formatPublicMetrics(incompleteUsage, context), "42k tok · ctx 38% · ~$0.84");
 
 	// When cost is disabled explicitly (showCost = false)
-	assert.equal(formatPublicMetrics(usage, context, "strict", false), "42k tok · ctx 38%");
+	assert.equal(formatPublicMetrics(usage, context, false), "42k tok · ctx 38%");
 
 	// Without context percent: context is omitted cleanly, never ctx ?
 	assert.equal(
-		formatPublicMetrics(usage, { tokens: null, contextWindow: 8000, percent: null }, "strict"),
+		formatPublicMetrics(usage, { tokens: null, contextWindow: 8000, percent: null }),
 		"42k tok · $0.84",
 	);
 
 	// When usage cost is undefined: price is omitted cleanly
 	const noCostUsage = { ...emptyUsageTotals(), total: 42_000 };
-	assert.equal(formatPublicMetrics(noCostUsage, context, "strict"), "42k tok · ctx 38%");
+	assert.equal(formatPublicMetrics(noCostUsage, context), "42k tok · ctx 38%");
 });
 
 // ---------------------------------------------------------------------------
@@ -880,7 +869,8 @@ test("environment variable overrides for buttons and assets", () => {
 	try {
 		const customUrlBadge = buildSingleSessionActivity(record);
 		assert.equal(customUrlBadge.smallImageKey, "https://example.com/icon.png");
-		assert.equal(customUrlBadge.smallImageUrl, "https://example.com/icon.png");
+		// The URL is the image key; no click-through link to the raw image.
+		assert.equal(customUrlBadge.smallImageUrl, undefined);
 	} finally {
 		delete process.env[SMALL_IMAGES_ENV];
 	}
@@ -1291,7 +1281,13 @@ test("manager publishes metrics and clears the final session", async () => {
 	assert.equal(manager.isPublisher(), true);
 	assert.equal(transport.connectCount, 1);
 
-	await manager.recordUsage({ input: 1_000, output: 200, cost: 0.42 });
+	await manager.setUsage({
+		...emptyUsageTotals(),
+		input: 1_000,
+		output: 200,
+		total: 1_200,
+		cost: 0.42,
+	});
 	await manager.setPhase("tools", "editing");
 	await manager.refresh();
 	const activity = transport.activities.at(-1);
@@ -1515,7 +1511,7 @@ test("publisher reloads shared privacy after a standby session changes it", asyn
 		projectName: "private-project",
 		startedAt: 1_000,
 		privacyMode,
-		readPrivacyMode: async () => privacyMode,
+		readSettings: async () => ({ privacyMode }),
 		stateStore,
 		createTransport: () => transport,
 		logger: () => {},
@@ -1525,7 +1521,7 @@ test("publisher reloads shared privacy after a standby session changes it", asyn
 		projectName: "standby",
 		startedAt: 2_000,
 		privacyMode,
-		readPrivacyMode: async () => privacyMode,
+		readSettings: async () => ({ privacyMode }),
 		stateStore,
 		createTransport: () => new MockTransport(),
 		logger: () => {},
@@ -1719,14 +1715,12 @@ test("DiscordPresenceManager setActiveSubagents updates presence and activity", 
 	});
 
 	await manager.start();
-	assert.equal(manager.getActiveSubagents(), 0);
 	assert.match(transport.activities.at(-1)?.details ?? "", /Idle/);
 	assert.equal(transport.activities.at(-1)?.smallImageKey, ACTION_BADGE_URLS.idle);
 
 	// Update subagents to 2 while session is idle
 	await manager.setActiveSubagents(2);
 	await manager.refresh();
-	assert.equal(manager.getActiveSubagents(), 2);
 	assert.match(transport.activities.at(-1)?.details ?? "", /2 subagents running/);
 	assert.equal(transport.activities.at(-1)?.smallImageKey, ACTION_BADGE_URLS.subagents);
 	assert.equal(transport.activities.at(-1)?.smallImageText, "2 subagents running");
@@ -1734,7 +1728,6 @@ test("DiscordPresenceManager setActiveSubagents updates presence and activity", 
 	// Subagents complete -> count becomes 0
 	await manager.setActiveSubagents(0);
 	await manager.refresh();
-	assert.equal(manager.getActiveSubagents(), 0);
 	assert.match(transport.activities.at(-1)?.details ?? "", /Idle/);
 	assert.equal(transport.activities.at(-1)?.smallImageKey, ACTION_BADGE_URLS.idle);
 	assert.equal(transport.activities.at(-1)?.smallImageText, "Idle");
@@ -1862,34 +1855,39 @@ test("isSubagentRecord identifies subagent session records", () => {
 	assert.equal(isSubagentRecord(worktreeRec), true);
 });
 
-test("subagents running are not calculated as sessions", () => {
+test("the shared registry drops subagent records left by older versions", async (t) => {
+	const dir = await mkdtemp(join(os.tmpdir(), "pi-discord-sub-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const filePath = join(dir, "state.json");
+	const now = 10_000;
 	const mainSession = makeRecord("main-sess", 100, {
 		projectName: "main-project",
 		phase: "thinking",
 		action: "thinking",
 		activeSubagents: 2,
+		lastSeenAt: now,
 	});
 	const subagentSession = makeRecord("sub-wt", 150, {
 		projectName: "main-project/pi-worktree-123-0",
 		phase: "tools",
 		action: "reading",
 		isSubagent: true,
+		lastSeenAt: now,
 	});
-
-	const state: PresenceState = {
-		version: 1,
-		publisherId: "main-sess",
-		publisherGeneration: 1,
-		sessions: {
-			"main-sess": mainSession,
-			"sub-wt": subagentSession,
-		},
-		updatedAt: 200,
-	};
-
-	// buildAggregateActivity should treat this as a single session, not 2 sessions
+	await writeFile(
+		filePath,
+		JSON.stringify({
+			version: 1,
+			publisherId: "main-sess",
+			publisherGeneration: 1,
+			sessions: { "main-sess": mainSession, "sub-wt": subagentSession },
+			updatedAt: now,
+		}),
+	);
+	const state = await new FilePresenceStateStore(filePath, { now: () => now }).read();
+	assert.deepEqual(Object.keys(state.sessions), ["main-sess"]);
+	// One main session with subagents, not "2 Pi sessions".
 	const activity = buildAggregateActivity(state);
-	// Details should show subagent running info under main session, not "2 Pi sessions"
 	assert.match(activity.details, /Thinking \(2 subagents\)/);
 	assert.doesNotMatch(activity.details, /2 Pi sessions/);
 });
@@ -2282,7 +2280,7 @@ test("WslDiscordIpcTransport efficiently reassembles fragmented incoming data an
 	assert.equal(messages.length, 1);
 	assert.deepEqual(messages[0], { cmd: "DISPATCH", evt: "READY", data: { user: { id: "123" } } });
 	// Ensure buffer memory is reclaimed
-	assert.equal(transport.incoming.length, 0);
+	assert.equal((transport as unknown as { incomingBytes: number }).incomingBytes, 0);
 	await transport.close();
 });
 
@@ -2469,4 +2467,165 @@ test("displayThinkingLevel shows off only for reasoning models", () => {
 	assert.equal(displayThinkingLevel({ reasoning: false }, "off"), undefined);
 	assert.equal(displayThinkingLevel({ reasoning: false }, "low"), "low");
 	assert.equal(displayThinkingLevel(undefined, undefined), undefined);
+});
+
+test("collectUsageFromEntries counts usage entries the way Pi's /session does", () => {
+	const totals = collectUsageFromEntries([
+		{
+			type: "message",
+			message: { role: "assistant", usage: { input: 100, output: 20, cost: { total: 0.1 } } },
+		},
+		// Idle cache warming and pi.appendUsage() records carry no message.
+		{
+			type: "usage",
+			kind: "cache_warm",
+			usage: { input: 0, output: 0, cacheRead: 500, cacheWrite: 0, cost: { total: 0.05 } },
+		},
+		{ type: "message", message: { role: "user", content: "hi" } },
+		{ type: "label", label: "x" },
+	]);
+	assert.equal(totals.input, 100);
+	assert.equal(totals.cacheRead, 500);
+	assert.equal(totals.total, 620);
+	assert.equal(totals.cost?.toFixed(2), "0.15");
+	assert.equal(totals.costComplete, true);
+});
+
+test("a session without usage yet keeps the combined cost exact", () => {
+	const priced = makeRecord("a", 100, {
+		usage: { ...emptyUsageTotals(), input: 1_000, total: 1_000, cost: 0.84 },
+	});
+	const fresh = makeRecord("b", 200);
+	const activity = buildAggregateActivity({
+		version: 1,
+		publisherId: "a",
+		publisherGeneration: 1,
+		sessions: { a: priced, b: fresh },
+		updatedAt: 0,
+	});
+	assert.match(activity.details, / · \$0\.84$/);
+});
+
+test("the publisher applies shared settings switched in another session", async (t) => {
+	const stateStore = new MemoryStateStore();
+	const transport = new MockTransport();
+	let settings: { enabled: boolean; showCost: boolean; enableButtons: boolean } = {
+		enabled: true,
+		showCost: true,
+		enableButtons: true,
+	};
+	const manager = new DiscordPresenceManager({
+		clientId: CLIENT_ID,
+		projectName: "shared",
+		startedAt: 1_000,
+		initialUsage: { ...emptyUsageTotals(), input: 1_000, total: 1_000, cost: 0.5 },
+		readSettings: async () => settings,
+		stateStore,
+		createTransport: () => transport,
+		logger: () => {},
+	});
+	t.after(() => manager.stop());
+	await manager.start();
+	assert.match(transport.activities.at(-1)?.state ?? "", /\$0\.50/);
+	assert.ok(transport.activities.at(-1)?.buttons);
+
+	// Another (standby) session saved "cost off" and "buttons off".
+	settings = { ...settings, showCost: false, enableButtons: false };
+	await manager.refresh();
+	assert.doesNotMatch(transport.activities.at(-1)?.state ?? "", /\$/);
+	assert.equal(transport.activities.at(-1)?.buttons, undefined);
+
+	// Another session switched presence off: clear Discord and disconnect.
+	settings = { ...settings, enabled: false };
+	const published = transport.activities.length;
+	await manager.refresh();
+	assert.equal(manager.getStatus(), "disabled");
+	assert.equal(transport.clearCount, 1);
+	assert.equal(transport.closeCount, 1);
+	assert.equal(transport.activities.length, published);
+	// Heartbeats while switched off publish nothing.
+	await manager.refresh();
+	assert.equal(transport.activities.length, published);
+
+	// Switched back on: publishing resumes.
+	settings = { ...settings, enabled: true };
+	await manager.refresh();
+	assert.equal(manager.getStatus(), "connected");
+	assert.equal(transport.activities.length, published + 1);
+});
+
+test("an activity Discord rejects is backed off, not treated as an outage", async (t) => {
+	const stateStore = new MemoryStateStore();
+	const transport = new MockTransport();
+	let attempts = 0;
+	transport.setActivity = async () => {
+		attempts += 1;
+		throw new Error('child "large_image" fails because it is too long');
+	};
+	const logs: string[] = [];
+	const manager = new DiscordPresenceManager({
+		clientId: CLIENT_ID,
+		projectName: "rejected",
+		stateStore,
+		createTransport: () => transport,
+		logger: (message) => logs.push(message),
+		retryBaseMs: 60_000,
+	});
+	t.after(() => manager.stop());
+	await manager.start();
+	assert.equal(attempts, 2);
+	assert.equal(transport.closeCount, 0);
+	assert.equal(transport.connectCount, 1);
+	assert.notEqual(manager.getStatus(), "reconnecting");
+	assert.ok(logs.some((line) => line.includes("rejected the presence")));
+	assert.ok(!logs.some((line) => line.includes("unavailable")));
+	// Backed off: a refresh inside the backoff window sends nothing.
+	await manager.refresh();
+	assert.equal(attempts, 2);
+});
+
+test("a rate-limit close keeps the reconnect backoff instead of counting as published", async (t) => {
+	const stateStore = new MemoryStateStore();
+	const transport = new MockTransport();
+	transport.setActivity = async () => {
+		// Discord closes the socket with 4002 and the pending request fails.
+		transport.connected = false;
+		throw Object.assign(new Error("Rate limited"), { code: 4002 });
+	};
+	const manager = new DiscordPresenceManager({
+		clientId: CLIENT_ID,
+		projectName: "rate-limited",
+		stateStore,
+		createTransport: () => transport,
+		logger: () => {},
+		retryBaseMs: 60_000,
+	});
+	t.after(() => manager.stop());
+	await manager.start();
+	assert.equal(manager.getStatus(), "reconnecting");
+	assert.equal(transport.closeCount, 1);
+	// The reconnect delay holds: no new connection on an immediate refresh.
+	await manager.refresh();
+	assert.equal(transport.connectCount, 1);
+});
+
+test("settings changes wait for the minimum publish interval", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+	const stateStore = new MemoryStateStore();
+	const transport = new MockTransport();
+	const manager = new DiscordPresenceManager({
+		clientId: CLIENT_ID,
+		projectName: "throttled",
+		initialUsage: { ...emptyUsageTotals(), input: 10, total: 10, cost: 0.01 },
+		stateStore,
+		createTransport: () => transport,
+		logger: () => {},
+		minPublishIntervalMs: DEFAULT_MIN_PUBLISH_INTERVAL_MS,
+	});
+	t.after(() => manager.stop());
+	await manager.start();
+	assert.equal(transport.activities.length, 1);
+	await manager.setShowCost(false);
+	await manager.setEnableButtons(false);
+	assert.equal(transport.activities.length, 1);
 });

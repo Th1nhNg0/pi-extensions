@@ -36,8 +36,10 @@
  *   (20s → 30min) on API failures, and jitters ±20% so timers don't sync
  *   across sessions.
  *
- * API keys resolve from env first, then stored credentials in auth.json.
- * The Codex endpoint requires a browser User-Agent to pass Cloudflare.
+ * Credentials resolve through Pi's model registry, exactly as Pi sends them
+ * (a stored login wins over the environment; `!command` keys run; OAuth
+ * tokens refresh). The Codex endpoint requires a browser User-Agent to pass
+ * Cloudflare.
  */
 
 import fs from "node:fs";
@@ -48,13 +50,13 @@ import {
 	normalizeUsageData,
 	saveDiskCache,
 } from "./subscription/usage-cache.ts";
-import type { UsageBalance, UsageData } from "./subscription/usage-cache.ts";
+import type { UsageData } from "./subscription/usage-cache.ts";
 export { normalizeUsageData };
-export type { UsageBalance, UsageData };
+export type { UsageData };
 import { codexCfg, codexWindowKey, parseCodexUsage } from "./subscription/codex-usage.ts";
-import type { CodexUsageResponse, RateLimitWindowSnapshot } from "./subscription/codex-usage.ts";
+import type { CodexUsageResponse } from "./subscription/codex-usage.ts";
 export { codexCfg, codexWindowKey, parseCodexUsage };
-export type { CodexUsageResponse, RateLimitWindowSnapshot };
+export type { CodexUsageResponse };
 import { COOLDOWN_MS, MIN_FETCH_GAP_MS, nextDelay } from "./subscription/refresh-schedule.ts";
 import { opencodeCfg } from "./subscription/opencode-usage.ts";
 import { deepseekCfg } from "./subscription/deepseek-usage.ts";
@@ -66,6 +68,8 @@ import type {
 } from "./subscription/provider-config.ts";
 export { deepseekCfg, formatBalance, opencodeCfg };
 import { MissingCredentialError, hasUsageCredential } from "./subscription/credentials.ts";
+import type { CredentialSource } from "./subscription/credentials.ts";
+import { HttpStatusError } from "./subscription/http.ts";
 export { MissingCredentialError };
 import {
 	bar,
@@ -76,7 +80,6 @@ import {
 } from "./subscription/rendering.ts";
 import type { UsageStyle } from "./subscription/rendering.ts";
 export { bar, detailBar, fetchAgeLabel, formatUsageDetails, windowSegment };
-export type { UsageStyle };
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	agentFilePath,
@@ -100,7 +103,6 @@ import {
 } from "./subscription/refresh-command.ts";
 import type { RefreshOutcome, RefreshResult } from "./subscription/refresh-command.ts";
 export { formatRefreshNotice };
-export type { RefreshOutcome, RefreshResult };
 
 import {
 	DEEPSEEK_PEAK_WINDOWS,
@@ -124,7 +126,6 @@ export {
 	resetLabel,
 	usesDeepSeekPeakPricing,
 };
-export type { DeepSeekPeakInfo } from "./subscription/usage-windows.ts";
 
 const PREFS_FILE = "subscription-usage-prefs.json";
 
@@ -188,6 +189,8 @@ export const openaiCfg: LinkedProviderCfg = {
 
 interface StatusCtx {
 	model?: { provider?: string; id?: string };
+	/** Pi's model registry, which resolves every provider credential. */
+	modelRegistry?: CredentialSource;
 	ui: {
 		setStatus(key: string, text: string | undefined): void;
 		theme: { fg(color: string, text: string): string };
@@ -201,6 +204,8 @@ interface ProviderState {
 	lastText: string | undefined;
 	lastData: UsageData | undefined; // last successful payload (reset times)
 	failStreak: number; // consecutive failures → exponential backoff
+	/** The last failure was an auth rejection, which a re-login or token refresh can fix. */
+	authRejected: boolean;
 	timer: ReturnType<typeof setTimeout> | undefined;
 	timerDeadline?: number;
 	inFlight: Promise<RefreshOutcome> | undefined;
@@ -286,6 +291,7 @@ export default function (pi: ExtensionAPI) {
 			lastText: undefined,
 			lastData: undefined,
 			failStreak: 0,
+			authRejected: false,
 			timer: undefined,
 			timerDeadline: undefined,
 			inFlight: undefined,
@@ -320,6 +326,7 @@ export default function (pi: ExtensionAPI) {
 			state.lastFetch = disk.fetchedAt;
 			state.lastData = disk.data;
 			state.failStreak = 0;
+			state.authRejected = false;
 			cache.set(cfg.id, state);
 			state.lastText = renderText(cfg, disk.data, ui, currentModelId(cfg.id, ctx));
 			renderUi(ui, cfg.id, state.lastText);
@@ -398,6 +405,15 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	/** The session's credential source, or undefined when the ctx is stale. */
+	function safeCredentials(ctx: StatusCtx): CredentialSource | undefined {
+		try {
+			return ctx.modelRegistry;
+		} catch {
+			return undefined;
+		}
+	}
+
 	/** A coalesced provider fetch may finish after switching quota pools. */
 	function currentModelId(providerId: string, ctx: StatusCtx): string | undefined {
 		const model = safeModel(currentCtx ?? ctx);
@@ -420,8 +436,8 @@ export default function (pi: ExtensionAPI) {
 		{ force = false, hard = false, scheduled = false }: RefreshOptions = {},
 	): Promise<RefreshOutcome> {
 		if ("usageLink" in cfg) {
-			const available = hasUsageCredential(cfg.id);
-			// Never substitute legacy Codex quotas or an informational footer.
+			const available = hasUsageCredential(safeCredentials(ctx), cfg.id);
+			// Never substitute OpenAI Codex quotas or an informational footer.
 			renderUi(safeUi(ctx), cfg.id, undefined);
 			return available ? "unsupported" : "skipped";
 		}
@@ -449,18 +465,22 @@ export default function (pi: ExtensionAPI) {
 				state.lastFetch = disk.fetchedAt;
 				state.lastData = disk.data;
 				state.failStreak = 0;
+				state.authRejected = false;
 			}
 
 			// Event pokes (agent_settled) skip when we fetched moments ago, or
-			// while the API is failing and no reset is about to flip. Forced
-			// refetches (session start, model switch) always hit the API.
+			// while the API is failing and no reset is about to flip. An auth
+			// rejection is retried on the next poke instead: a finished turn is
+			// when Pi refreshes an expired login. Forced refetches (session
+			// start, model switch) always hit the API.
 			const reset = earliestReset(state.lastData, currentModelId(cfg.id, ctx), cfg.id, now);
 			const resetSoon = reset !== undefined && reset - now < COOLDOWN_MS;
 			if (
 				!force &&
 				!scheduled &&
 				state.lastText !== undefined &&
-				(now - state.lastAttempt < COOLDOWN_MS || (state.failStreak > 0 && !resetSoon))
+				(now - state.lastAttempt < COOLDOWN_MS ||
+					(state.failStreak > 0 && !resetSoon && !state.authRejected))
 			) {
 				const ui = safeUi(ctx);
 				if (ui && state.lastData) {
@@ -484,16 +504,20 @@ export default function (pi: ExtensionAPI) {
 
 			state.lastAttempt = now;
 			try {
-				const data = normalizeUsageData(await cfg.fetchUsage(ac.signal));
+				const data = normalizeUsageData(await cfg.fetchUsage(ac.signal, safeCredentials(ctx)));
 				if (!data) throw new Error("provider returned no valid usage data");
 				const ui = safeUi(ctx);
 				if (!ui || !isCurrentRequest()) return "cached";
-				state.lastFetch = now;
+				// One stamp for memory and disk, so the cache watcher does not
+				// mistake this process's own write for newer data.
+				const fetchedAt = Date.now();
+				state.lastFetch = fetchedAt;
 				state.failStreak = 0;
+				state.authRejected = false;
 				state.lastData = data;
 				state.lastText = renderText(cfg, data, ui, currentModelId(cfg.id, ctx));
 				renderUi(ui, cfg.id, state.lastText);
-				await saveDiskCache(cfg.id, data);
+				await saveDiskCache(cfg.id, data, fetchedAt);
 				return "fetched";
 			} catch (err) {
 				const ui = safeUi(ctx);
@@ -508,6 +532,8 @@ export default function (pi: ExtensionAPI) {
 					return "skipped";
 				}
 				state.failStreak += 1;
+				state.authRejected =
+					err instanceof HttpStatusError && (err.status === 401 || err.status === 403);
 				console.error(
 					`[${cfg.id}-usage] fetch failed (${state.failStreak}×): ` +
 						(err instanceof Error ? err.message : String(err)),
@@ -703,7 +729,7 @@ export default function (pi: ExtensionAPI) {
 		if (mode === "off") return;
 		const model = safeModel(ctx);
 		const activeCfg = cfgs
-			.filter((cfg) => hasUsageCredential(cfg.id))
+			.filter((cfg) => hasUsageCredential(safeCredentials(ctx), cfg.id))
 			.find((c) => c.id === model?.provider);
 		if (!activeCfg || "usageLink" in activeCfg) return;
 		try {
@@ -720,7 +746,8 @@ export default function (pi: ExtensionAPI) {
 	/** Detailed readout for every logged-in provider, from cache and disk. */
 	async function buildUsageDetails(ctx: UsageCmdCtx): Promise<string> {
 		const model = safeModel(ctx);
-		const loggedInCfgs = cfgs.filter((cfg) => hasUsageCredential(cfg.id));
+		const credentials = safeCredentials(ctx);
+		const loggedInCfgs = cfgs.filter((cfg) => hasUsageCredential(credentials, cfg.id));
 		const activeCfg = loggedInCfgs.find((c) => c.id === model?.provider);
 		const sections: string[] = [];
 		for (const cfg of loggedInCfgs) {
@@ -827,7 +854,10 @@ export default function (pi: ExtensionAPI) {
 				}),
 			{
 				getState: async (menuCtx) => {
-					const providers = cfgs.filter((cfg) => hasUsageCredential(cfg.id)).map((cfg) => cfg.id);
+					const credentials = safeCredentials(menuCtx);
+					const providers = cfgs
+						.filter((cfg) => hasUsageCredential(credentials, cfg.id))
+						.map((cfg) => cfg.id);
 					return {
 						mode,
 						detail: await buildUsageDetails(menuCtx),

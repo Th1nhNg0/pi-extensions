@@ -22,11 +22,12 @@
  * Optional environment settings:
  *   PI_REWRITE_MODEL=provider/id       seed the rewrite model (default: session model)
  *   PI_REWRITE_CONTEXT=on|off          seed context handling (default: on)
- *   PI_REWRITE_THINKING=<level>        minimal|low|medium|high|xhigh|max|default
+ *   PI_REWRITE_THINKING=<level>        off|minimal|low|medium|high|xhigh|max
  *   PI_REWRITE_TIMEOUT_MS=<ms>         rewrite timeout (default: 15000)
  *
- * Saved model/context preferences take precedence over environment values. Files
- * use PI_CODING_AGENT_DIR when set, otherwise ~/.pi/agent.
+ * Saved model/context preferences take precedence over environment values, and
+ * only settings changed with /rewrite are saved. Files use PI_CODING_AGENT_DIR
+ * when set, otherwise ~/.pi/agent.
  */
 
 import { randomUUID } from "node:crypto";
@@ -54,7 +55,7 @@ const PREFS_FILE = "prompt-rewriter-prefs.json";
 const STATUS_KEY = "prompt-rewriter";
 
 /** One table drives help, completions, and unknown-subcommand usage. */
-export const REWRITE_SPECS: readonly CommandSpec[] = [
+const REWRITE_SPECS: readonly CommandSpec[] = [
 	{
 		name: "",
 		hint: "<prompt>",
@@ -102,7 +103,7 @@ Make it actionable:
 Length: keep it close to the original, never more than about twice as long.`;
 
 /** Thinking levels accepted by the provider-neutral stream options. */
-export type RewriteThinking = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+type RewriteThinking = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface RewritePrefs {
 	/** Rewrite model as `provider/modelId`, or null for the session model. */
@@ -111,12 +112,12 @@ export interface RewritePrefs {
 	context: boolean;
 }
 
-export const DEFAULT_PREFS: RewritePrefs = {
+const DEFAULT_PREFS: RewritePrefs = {
 	model: null,
 	context: true,
 };
 
-export const REWRITE_THINKING_LEVELS: readonly RewriteThinking[] = [
+const REWRITE_THINKING_LEVELS: readonly RewriteThinking[] = [
 	"minimal",
 	"low",
 	"medium",
@@ -125,39 +126,38 @@ export const REWRITE_THINKING_LEVELS: readonly RewriteThinking[] = [
 	"max",
 ];
 
+/**
+ * Tokens a thinking level may spend before the answer. Some APIs count
+ * reasoning against the same output cap as the answer, so the cap leaves room
+ * for it; the values follow pi-ai's default thinking budgets.
+ */
+const THINKING_ALLOWANCE: Record<RewriteThinking, number> = {
+	minimal: 1024,
+	low: 2048,
+	medium: 8192,
+	high: 16384,
+	xhigh: 16384,
+	max: 16384,
+};
+
 export interface RewriteEnv {
 	model?: string;
 	context?: boolean;
-	thinking?: RewriteThinking | "default";
+	/** "off" sends no reasoning option, which turns thinking off where the model allows it. */
+	thinking?: RewriteThinking | "off";
 	timeoutMs?: number;
 }
 
 type EnvRecord = Record<string, string | undefined>;
 
-function asBoolean(value: unknown): boolean | undefined {
-	if (typeof value === "boolean") {
-		return value;
-	}
+export function normalizeThinking(value: unknown): RewriteThinking | "off" | undefined {
 	if (typeof value !== "string") {
 		return undefined;
 	}
 	const normalized = value.trim().toLowerCase();
-	if (["on", "true", "yes", "1", "enable", "enabled"].includes(normalized)) {
-		return true;
-	}
-	if (["off", "false", "no", "0", "disable", "disabled"].includes(normalized)) {
-		return false;
-	}
-	return undefined;
-}
-
-export function normalizeThinking(value: unknown): RewriteThinking | "default" | undefined {
-	if (typeof value !== "string") {
-		return undefined;
-	}
-	const normalized = value.trim().toLowerCase();
-	if (normalized === "default" || normalized === "off" || normalized === "none") {
-		return "default";
+	// "default" is the old name of this setting; it always meant no thinking.
+	if (normalized === "off" || normalized === "none" || normalized === "default") {
+		return "off";
 	}
 	return (REWRITE_THINKING_LEVELS as readonly string[]).includes(normalized)
 		? (normalized as RewriteThinking)
@@ -172,15 +172,6 @@ export function normalizeTimeout(value: unknown): number | undefined {
 	return Math.min(120_000, Math.max(1_000, Math.trunc(parsed)));
 }
 
-/** Validate a parsed prefs file, falling back to defaults on anything odd. */
-export function normalizePrefs(value: unknown): RewritePrefs {
-	const record = asRecord(value);
-	return {
-		model: normalizeModelRef(record?.model) ?? DEFAULT_PREFS.model,
-		context: asBoolean(record?.context) ?? DEFAULT_PREFS.context,
-	};
-}
-
 function normalizeModelRef(value: unknown): string | undefined {
 	if (typeof value !== "string") {
 		return undefined;
@@ -193,42 +184,77 @@ function normalizeModelRef(value: unknown): string | undefined {
 export function readEnv(env: EnvRecord): RewriteEnv {
 	return {
 		model: normalizeModelRef(env.PI_REWRITE_MODEL),
-		context: asBoolean(env.PI_REWRITE_CONTEXT),
+		context: env.PI_REWRITE_CONTEXT === undefined ? undefined : parseOnOff(env.PI_REWRITE_CONTEXT),
 		thinking: normalizeThinking(env.PI_REWRITE_THINKING) ?? "minimal",
 		timeoutMs: normalizeTimeout(env.PI_REWRITE_TIMEOUT_MS),
 	};
 }
 
+/** The settings a prefs file really holds: only valid values the user saved. */
+export function storedPrefs(fileValue: unknown): Partial<RewritePrefs> {
+	const record = asRecord(fileValue);
+	const stored: Partial<RewritePrefs> = {};
+	if (record && Object.hasOwn(record, "model")) {
+		const model = record.model === null ? null : normalizeModelRef(record.model);
+		if (model !== undefined) stored.model = model;
+	}
+	if (typeof record?.context === "boolean") stored.context = record.context;
+	return stored;
+}
+
 /** Stored settings win; environment values seed settings that have not been saved. */
 export function resolvePrefs(fileValue: unknown, env: RewriteEnv): RewritePrefs {
-	const record = asRecord(fileValue);
-	const prefs = normalizePrefs(fileValue);
-	const hasModelPref = Boolean(
-		record &&
-			Object.hasOwn(record, "model") &&
-			(record.model === null || normalizeModelRef(record.model) !== undefined),
-	);
-	const hasContextPref = typeof record?.context === "boolean";
+	const stored = storedPrefs(fileValue);
 	return {
-		model: hasModelPref ? prefs.model : (env.model ?? prefs.model),
-		context: hasContextPref ? prefs.context : (env.context ?? prefs.context),
+		model: stored.model !== undefined ? stored.model : (env.model ?? DEFAULT_PREFS.model),
+		context: stored.context ?? env.context ?? DEFAULT_PREFS.context,
 	};
 }
 
-export function parseModelRef(value: string): { provider: string; modelId: string } | undefined {
+export interface ModelRef {
+	provider: string;
+	modelId: string;
+}
+
+/** The first `provider/id` split of a reference, or undefined when it has none. */
+export function parseModelRef(value: string): ModelRef | undefined {
+	return modelRefCandidates(value)[0];
+}
+
+/**
+ * Every `provider/id` split of a reference, first slash first. Provider ids may
+ * contain slashes (URL-based local providers) and so may model ids
+ * (`openrouter/anthropic/claude`), so only the registry can tell which is meant.
+ */
+export function modelRefCandidates(value: string): ModelRef[] {
 	const trimmed = value.trim();
-	const index = trimmed.indexOf("/");
-	if (index <= 0 || index === trimmed.length - 1) {
-		return undefined;
+	const candidates: ModelRef[] = [];
+	for (let index = trimmed.indexOf("/"); index !== -1; index = trimmed.indexOf("/", index + 1)) {
+		if (index > 0 && index < trimmed.length - 1) {
+			candidates.push({ provider: trimmed.slice(0, index), modelId: trimmed.slice(index + 1) });
+		}
 	}
-	return { provider: trimmed.slice(0, index), modelId: trimmed.slice(index + 1) };
+	return candidates;
+}
+
+type ModelLike = NonNullable<ExtensionContext["model"]>;
+
+/** The model a `provider/id` reference names, trying each possible split. */
+function findModel(ctx: ExtensionContext, reference: string): ModelLike | undefined {
+	for (const ref of modelRefCandidates(reference)) {
+		const found = ctx.modelRegistry.find(ref.provider, ref.modelId);
+		if (found) return found;
+	}
+	return undefined;
 }
 
 // ---------------------------------------------------------------------------
 // Output validation
 // ---------------------------------------------------------------------------
 
-const PATH_PATTERN = /\b[\w.@-]+(?:\/[\w.@-]+)+\b/g;
+/** `~/x`, `./x`, `../x`, or two or more slash-joined segments with an optional leading `/`. */
+const PATH_PATTERN =
+	/(?<![\w.@~/-])(?:(?:~|\.{1,2})\/[\w.@-]+(?:\/[\w.@-]+)*|\/?[\w.@-]+(?:\/[\w.@-]+)+)\/?/g;
 const FLAG_PATTERN = /(?:^|\s)(--?[A-Za-z][\w-]*)/g;
 const ENV_PATTERN = /\$\{?[A-Z_][A-Z0-9_]*\}?/g;
 const SNAKE_PATTERN = /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/g;
@@ -238,28 +264,65 @@ const FILENAME_PATTERN =
 	/\b[\w-]+\.(?:ts|tsx|js|jsx|mjs|mts|py|go|rs|java|rb|json|ya?ml|toml|md|css|html|sh|sql)\b/g;
 const CONSTANT_PATTERN = /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g;
 const BACKTICK_PATTERN = /`([^`\n]+)`/g;
-const URL_PATTERN = /https?:\/\/[^\s)]+/g;
+/** Quotes, brackets and backticks end a URL; trailing sentence punctuation is cut below. */
+const URL_PATTERN = /https?:\/\/[^\s<>"'`)\]}]+/g;
+const TRAILING_PUNCTUATION = /[.,;:!?]+$/;
 const FENCE_PATTERN = /```/g;
 
-const NON_PATH_WORDS = new Set(["and/or", "he/she", "she/he", "24/7", "w/o", "n/a"]);
+/** A rewrite may grow to this many times the original (or 400 characters). */
+const MAX_GROWTH_RATIO = 3;
+const MIN_GROWTH_ALLOWANCE = 400;
+/** A long original may not shrink below this share of its length. */
+const MIN_SHRINK_RATIO = 0.34;
 
 function matchAll(pattern: RegExp, text: string): string[] {
 	const matches: string[] = [];
 	for (const match of text.matchAll(pattern)) {
 		const value = (match[1] ?? match[0]).trim();
-		if (value.length >= 2 && !NON_PATH_WORDS.has(value.toLowerCase())) {
+		if (value.length >= 2) {
 			matches.push(value);
 		}
 	}
 	return matches;
 }
 
+/** URLs without the sentence punctuation that follows them ("…/issues/12."). */
+function urlTokens(text: string): string[] {
+	return matchAll(URL_PATTERN, text)
+		.map((url) => url.replace(TRAILING_PUNCTUATION, ""))
+		.filter((url) => url.length > "https://".length);
+}
+
+/**
+ * Whether a slash-joined word names a path rather than a pair of words.
+ * "read/write", "client/server" and "12/25" are prose; "src/a.ts", "./x",
+ * "~/notes", "@scope/pkg", "v1/users" and "a/b/c" are paths.
+ */
+function isPathLike(token: string): boolean {
+	if (/^(?:~|\.{1,2})?\//.test(token)) {
+		return true;
+	}
+	const segments = token.split("/");
+	if (segments.length >= 3) {
+		return true;
+	}
+	return segments.some(
+		(segment) => /[._@-]/.test(segment) || (/\d/.test(segment) && /[A-Za-z]/.test(segment)),
+	);
+}
+
+function pathTokens(text: string): string[] {
+	return matchAll(PATH_PATTERN, text)
+		.map((path) => path.replace(TRAILING_PUNCTUATION, "").replace(/\/$/, ""))
+		.filter((path) => path.includes("/") && isPathLike(path));
+}
+
 /** Tokens a rewrite must carry over verbatim. */
 export function protectedTokens(text: string): string[] {
 	const tokens = [
-		...matchAll(URL_PATTERN, text),
+		...urlTokens(text),
 		...matchAll(BACKTICK_PATTERN, text),
-		...matchAll(PATH_PATTERN, text),
+		...pathTokens(text),
 		...matchAll(FILENAME_PATTERN, text),
 		...matchAll(FLAG_PATTERN, text),
 		...matchAll(ENV_PATTERN, text),
@@ -292,25 +355,73 @@ function stripWrappingFence(text: string): string {
 	return inner.includes("```") ? text : inner;
 }
 
-const LEADING_LABEL =
-	/^(?:#{1,6}\s*)?(?:\*\*)?(?:rewritten|improved|enhanced|revised|clarified|updated)\s*(?:prompt|request|version)?(?:\*\*)?\s*[:\-\u2013\u2014]\s*/i;
+/** The request is sent inside `<request>` tags; a model sometimes echoes them. */
+function stripRequestWrapper(text: string): string {
+	const match = /^<request>\s*([\s\S]*?)\s*<\/request>$/.exec(text);
+	const inner = match?.[1];
+	return inner !== undefined && !inner.includes("<request>") ? inner : text;
+}
+
+const QUOTE_PAIRS: Readonly<Record<string, string>> = {
+	'"': '"',
+	"'": "'",
+	"\u201c": "\u201d",
+	"\u2018": "\u2019",
+	"\u00ab": "\u00bb",
+	"\u300c": "\u300d",
+};
+
+/** Output wrapped as one quotation; quotes inside it mean it is not a wrapper. */
+function stripWrappingQuotes(text: string): string {
+	const open = text[0] ?? "";
+	const close = QUOTE_PAIRS[open];
+	if (close === undefined || text.length < 3 || !text.endsWith(close)) {
+		return text;
+	}
+	const inner = text.slice(1, -1);
+	return inner.includes(open) || inner.includes(close) ? text : inner.trim();
+}
+
+const LABEL_WORDS = "(?:rewritten|improved|enhanced|revised|clarified|updated)";
+const BOLD = "(?:\\*\\*|__)?";
+/** `Rewritten prompt:`, `**Rewritten prompt:**` or `## Improved version —` before the text. */
+const LEADING_LABEL = new RegExp(
+	`^(?:#{1,6}\\s*)?${BOLD}${LABEL_WORDS}\\s*(?:prompt|request|version)?\\s*${BOLD}\\s*[:\\-\\u2013\\u2014]\\s*${BOLD}\\s*`,
+	"i",
+);
+/** A line that is only a label, such as a `## Rewritten Prompt` heading. */
+const LABEL_LINE = new RegExp(
+	`^(?:#{1,6}\\s*)?${BOLD}${LABEL_WORDS}\\s+(?:prompt|request|version)\\s*${BOLD}\\s*:?\\s*${BOLD}$`,
+	"i",
+);
 const LEADING_SENTENCE =
 	/^(?:sure[,!.]?\s*)?here(?:'s| is) the (?:rewritten|improved|enhanced|revised) (?:prompt|request|version)\b[^\n]*:\s*/i;
+
+function firstLineOf(text: string): string {
+	const end = text.indexOf("\n");
+	return end === -1 ? text : text.slice(0, end);
+}
+
+function startsWithLabel(text: string): boolean {
+	const line = firstLineOf(text);
+	return LEADING_LABEL.test(line) || LABEL_LINE.test(line);
+}
 
 function stripLeadingLabel(text: string): string {
 	const withoutSentence = text.replace(LEADING_SENTENCE, "");
 	const firstLineEnd = withoutSentence.indexOf("\n");
-	const firstLine = firstLineEnd === -1 ? withoutSentence : withoutSentence.slice(0, firstLineEnd);
+	const firstLine = firstLineOf(withoutSentence);
+	const rest = firstLineEnd === -1 ? "" : withoutSentence.slice(firstLineEnd);
 	if (firstLine.length > 80) {
 		return withoutSentence;
+	}
+	if (LABEL_LINE.test(firstLine) && rest.trim().length > 0) {
+		return rest;
 	}
 	if (!LEADING_LABEL.test(firstLine)) {
 		return withoutSentence;
 	}
-	return (
-		firstLine.replace(LEADING_LABEL, "") +
-		(firstLineEnd === -1 ? "" : withoutSentence.slice(firstLineEnd))
-	);
+	return firstLine.replace(LEADING_LABEL, "") + rest;
 }
 
 const ASSISTANT_VOICE =
@@ -319,9 +430,30 @@ const ASSISTANT_VOICE =
 export type SanitizeOutcome =
 	{ ok: true; text: string; changed: boolean } | { ok: false; reason: string };
 
-export interface SanitizeOptions {
-	maxGrowthRatio?: number;
-	minShrinkRatio?: number;
+/** The longest rewrite the sanitizer accepts for an original of this length. */
+function maxRewriteChars(sourceLength: number): number {
+	return Math.max(MIN_GROWTH_ALLOWANCE, sourceLength * MAX_GROWTH_RATIO);
+}
+
+/**
+ * Remove the wrappers a model puts around its answer: echoed request tags, a
+ * code fence, a label and quotation marks. A wrapper the original itself has
+ * (a prompt that is one fenced block, say) is part of the prompt and stays.
+ */
+function stripWrappers(source: string, raw: string): string {
+	const steps: Array<(text: string) => string> = [];
+	if (!source.includes("<request>")) steps.push(stripRequestWrapper);
+	if (stripWrappingFence(source) === source) steps.push(stripWrappingFence);
+	if (!startsWithLabel(source) && !LEADING_SENTENCE.test(source)) steps.push(stripLeadingLabel);
+	if (stripWrappingQuotes(source) === source) steps.push(stripWrappingQuotes);
+	// Wrappers nest ("Rewritten prompt:" over a fence), so peel until none is left.
+	let text = raw;
+	for (let round = 0; round < 4; round += 1) {
+		const before = text;
+		for (const step of steps) text = step(text).trim();
+		if (text === before) break;
+	}
+	return text;
 }
 
 /**
@@ -329,17 +461,13 @@ export interface SanitizeOptions {
  *
  * Rejecting is always safe: the caller falls back to the original text.
  */
-export function sanitizeRewrite(
-	original: string,
-	raw: string,
-	options: SanitizeOptions = {},
-): SanitizeOutcome {
+export function sanitizeRewrite(original: string, raw: string): SanitizeOutcome {
 	const source = original.replace(/\r\n?/g, "\n").trim();
 	let text = raw.replace(/\r\n?/g, "\n").trim();
 	if (text.length === 0) {
 		return { ok: false, reason: "empty output" };
 	}
-	text = stripLeadingLabel(stripWrappingFence(text)).trim();
+	text = stripWrappers(source, text);
 	if (text.length === 0) {
 		return { ok: false, reason: "empty output" };
 	}
@@ -350,12 +478,10 @@ export function sanitizeRewrite(
 	if (missing.length > 0) {
 		return { ok: false, reason: `dropped ${missing.slice(0, 3).join(", ")}` };
 	}
-	const maxGrowth = options.maxGrowthRatio ?? 3;
-	if (text.length > Math.max(400, source.length * maxGrowth)) {
+	if (text.length > maxRewriteChars(source.length)) {
 		return { ok: false, reason: "grew too much" };
 	}
-	const minShrink = options.minShrinkRatio ?? 0.34;
-	if (source.length >= 160 && text.length < source.length * minShrink) {
+	if (source.length >= 160 && text.length < source.length * MIN_SHRINK_RATIO) {
 		return { ok: false, reason: "lost content" };
 	}
 	if (ASSISTANT_VOICE.test(text) && !ASSISTANT_VOICE.test(source)) {
@@ -468,48 +594,22 @@ export interface RewriteOutcome {
 	reason?: string;
 }
 
-type ModelLike = NonNullable<ExtensionContext["model"]>;
+type ModelRegistry = ExtensionContext["modelRegistry"];
+type StreamContext = Parameters<ModelRegistry["streamSimple"]>[1];
+type StreamOptions = NonNullable<Parameters<ModelRegistry["streamSimple"]>[2]>;
+type AssistantReply = Awaited<ReturnType<ReturnType<ModelRegistry["streamSimple"]>["result"]>>;
 
-/** Structural view of an assistant message; avoids depending on pi-ai types. */
-interface MessageLike {
-	stopReason?: string;
-	errorMessage?: string;
-	content: readonly unknown[];
-}
-
-/**
- * The pinned dev dependency (0.84) predates `ModelRegistry.streamSimple`, while
- * current Pi exposes it. Use it when present and fall back to `complete`.
- */
-interface RewriteRegistryBridge {
-	streamSimple?(
-		model: ModelLike,
-		context: unknown,
-		options?: Record<string, unknown>,
-	): { result(): Promise<MessageLike> };
-	complete?(
-		model: ModelLike,
-		context: unknown,
-		options?: Record<string, unknown>,
-	): Promise<MessageLike>;
-}
-
-function registryBridge(ctx: ExtensionContext): RewriteRegistryBridge {
-	return ctx.modelRegistry as unknown as RewriteRegistryBridge;
-}
-
-export interface ResolvedModel {
+interface ResolvedModel {
 	model?: ModelLike;
 	error?: string;
 }
 
-export function resolveRewriteModel(ctx: ExtensionContext, prefs: RewritePrefs): ResolvedModel {
+function resolveRewriteModel(ctx: ExtensionContext, prefs: RewritePrefs): ResolvedModel {
 	if (prefs.model) {
-		const ref = parseModelRef(prefs.model);
-		if (!ref) {
+		if (!parseModelRef(prefs.model)) {
 			return { error: `invalid model "${prefs.model}" (expected provider/model)` };
 		}
-		const found = ctx.modelRegistry.find(ref.provider, ref.modelId);
+		const found = findModel(ctx, prefs.model);
 		if (!found) {
 			return { error: `model ${prefs.model} not found` };
 		}
@@ -528,30 +628,62 @@ export function resolveRewriteModel(ctx: ExtensionContext, prefs: RewritePrefs):
 	return { model };
 }
 
-export interface RewriteOptions {
+interface RewriteOptions {
 	ctx: ExtensionContext;
 	prefs: RewritePrefs;
 	text: string;
 	context?: string | undefined;
-	thinking?: RewriteThinking | "default" | undefined;
+	thinking?: RewriteThinking | "off" | undefined;
 	timeoutMs?: number;
 	/** Cancels the rewrite (e.g. Esc in the TUI); reported as "cancelled". */
 	signal?: AbortSignal;
 }
 
-function assistantText(message: { content: readonly unknown[] }): string {
-	return message.content
-		.filter((part): part is { type: "text"; text: string } => {
-			const block = asRecord(part);
-			return block?.type === "text" && typeof block.text === "string";
-		})
-		.map((part) => part.text)
-		.join("\n")
-		.trim();
+/** OpenAI Responses marks a preamble as `commentary` in the text signature. */
+function isCommentary(block: Record<string, unknown>): boolean {
+	const signature = block.textSignature;
+	if (typeof signature !== "string" || !signature.startsWith("{")) {
+		return false;
+	}
+	try {
+		return asRecord(JSON.parse(signature))?.phase === "commentary";
+	} catch {
+		return false;
+	}
+}
+
+/** The answer text of a reply, without any commentary the model streamed first. */
+export function assistantText(message: { content: readonly unknown[] }): string {
+	const parts: string[] = [];
+	for (const part of message.content) {
+		const block = asRecord(part);
+		if (block?.type === "text" && typeof block.text === "string" && !isCommentary(block)) {
+			parts.push(block.text);
+		}
+	}
+	return parts.join("\n").trim();
+}
+
+/**
+ * Output cap for one rewrite: room for the longest answer the sanitizer
+ * accepts (at about two characters a token, so dense scripts fit too), plus
+ * the thinking budget on APIs that count reasoning against the same cap.
+ */
+export function rewriteMaxTokens(
+	promptChars: number,
+	thinking: RewriteThinking | "off" | undefined,
+	modelMaxTokens?: number,
+): number {
+	const answer = Math.ceil(maxRewriteChars(promptChars) / 2) + 256;
+	const reasoning = thinking && thinking !== "off" ? THINKING_ALLOWANCE[thinking] : 0;
+	const wanted = answer + reasoning;
+	return modelMaxTokens !== undefined && modelMaxTokens > 0
+		? Math.min(wanted, modelMaxTokens)
+		: wanted;
 }
 
 /** Rewrite one prompt. Never throws; failures degrade to the original text. */
-export async function rewritePrompt(options: RewriteOptions): Promise<RewriteOutcome> {
+async function rewritePrompt(options: RewriteOptions): Promise<RewriteOutcome> {
 	const original = options.text;
 	const trimmed = original.replace(/\r\n?/g, "\n").trim();
 	if (trimmed.length === 0) {
@@ -561,12 +693,7 @@ export async function rewritePrompt(options: RewriteOptions): Promise<RewriteOut
 	if (!resolved.model) {
 		return { status: "unavailable", text: original, reason: resolved.error ?? "no model" };
 	}
-
-	const bridge = registryBridge(options.ctx);
-	const useStream = typeof bridge.streamSimple === "function";
-	if (!useStream && typeof bridge.complete !== "function") {
-		return { status: "unavailable", text: original, reason: "model registry cannot run requests" };
-	}
+	const model = resolved.model;
 
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 	const controller = new AbortController();
@@ -582,27 +709,20 @@ export async function rewritePrompt(options: RewriteOptions): Promise<RewriteOut
 		options.signal?.addEventListener("abort", cancel, { once: true });
 	}
 
-	const reasoning =
-		options.thinking && options.thinking !== "default" ? options.thinking : undefined;
-	const baseOptions: Record<string, unknown> = {
+	const reasoning = options.thinking && options.thinking !== "off" ? options.thinking : undefined;
+	const streamOptions: StreamOptions = {
 		signal: controller.signal,
-		maxTokens: Math.min(2400, Math.max(512, Math.ceil(trimmed.length / 3) + 512)),
+		maxTokens: rewriteMaxTokens(trimmed.length, reasoning, model.maxTokens),
 		cacheRetention: "none",
 		sessionId: randomUUID(),
+		...(reasoning ? { reasoning } : {}),
 	};
-	const context = {
+	const context: StreamContext = {
 		systemPrompt: REWRITER_SYSTEM_PROMPT,
 		messages: [
 			{
-				role: "user" as const,
-				content: [
-					{
-						type: "text" as const,
-						text: buildUserContent(trimmed, {
-							context: options.context,
-						}),
-					},
-				],
+				role: "user",
+				content: [{ type: "text", text: buildUserContent(trimmed, { context: options.context }) }],
 				timestamp: Date.now(),
 			},
 		],
@@ -617,13 +737,11 @@ export async function rewritePrompt(options: RewriteOptions): Promise<RewriteOut
 	});
 
 	try {
-		const pending = useStream
-			? bridge.streamSimple!(
-					resolved.model,
-					context,
-					reasoning ? { ...baseOptions, reasoning } : baseOptions,
-				).result()
-			: bridge.complete!(resolved.model, context, baseOptions);
+		const pending: Promise<AssistantReply> = options.ctx.modelRegistry
+			.streamSimple(model, context, streamOptions)
+			.result();
+		// A reply that lands after the timeout or a cancel is dropped, not rejected.
+		pending.catch(() => undefined);
 		const message = await Promise.race([pending, timeoutPromise]);
 		if (!message) {
 			controller.abort();
@@ -700,12 +818,18 @@ export function parseRewriteArgs(args: string): RewriteAction {
 	if (sub === "last" && rest.length === 0) {
 		return { action: "last" };
 	}
-	// `model <provider/id>|reset` takes exactly one word; a sentence is a prompt.
+	// `model <provider/id>|reset` takes exactly one word shaped like a model
+	// reference; "model validation" or a sentence is a prompt.
 	if (sub === "model" && !/\s/.test(rest)) {
 		if (rest.length === 0) {
 			return { action: "model", value: undefined };
 		}
-		return { action: "model", value: rest.toLowerCase() === "reset" ? "reset" : rest };
+		if (rest.toLowerCase() === "reset") {
+			return { action: "model", value: "reset" };
+		}
+		if (parseModelRef(rest)) {
+			return { action: "model", value: rest };
+		}
 	}
 	if (sub === "context") {
 		if (rest.length === 0) {
@@ -734,7 +858,9 @@ export function formatLastRewrite(last: LastOutcome | undefined): string {
 	const when = new Date(last.at).toISOString().replace("T", " ").slice(0, 19);
 	const lines = [`${last.kind} · ${when} UTC`];
 	lines.push("", "Original:", last.original);
-	if (last.text !== undefined) {
+	if (last.kind === "unchanged") {
+		lines.push("", "The prompt was already clear; the rewrite kept it as it was.");
+	} else if (last.text !== undefined) {
 		lines.push("", "Rewritten:", last.text);
 	}
 	if (last.reason) {
@@ -777,18 +903,61 @@ function canEdit(ctx: ExtensionContext): boolean {
 	return ctx.hasUI && (ctx.mode === "tui" || ctx.mode === "rpc");
 }
 
+/** Caps Lock and Num Lock, which Kitty reports as modifiers of any key. */
+const LOCK_MASK = 64 + 128;
+
+/**
+ * Whether raw terminal input is an Escape key press. Pi turns the Kitty
+ * keyboard protocol on where the terminal has it (Kitty, Ghostty, WezTerm,
+ * foot…), and Escape then arrives as `ESC [ 27 u`, with optional modifier and
+ * event-type fields, or as xterm modifyOtherKeys `ESC [ 27 ; 1 ; 27 ~`, rather
+ * than as one ESC byte. A key release is not a press; a repeat is.
+ */
+export function isEscapePress(data: string): boolean {
+	if (data === "\x1b") {
+		return true;
+	}
+	if (!data.startsWith("\x1b[")) {
+		return false;
+	}
+	const sequence = data.slice(2);
+	const kitty = /^27(?::\d*)?(?::\d+)?(?:;(\d+))?(?::(\d+))?u$/.exec(sequence);
+	if (kitty) {
+		const modifier = (Number(kitty[1] ?? "1") - 1) & ~LOCK_MASK;
+		return modifier === 0 && kitty[2] !== "3";
+	}
+	const other = /^27;(\d+);27~$/.exec(sequence);
+	return other !== null && Number(other[1]) - 1 === 0;
+}
+
+/**
+ * Run a UI call on a context that may have gone stale. After `/new`,
+ * `/resume`, a fork or a reload Pi invalidates the old context, and every
+ * call on it throws; once the session has shut down there is nothing to show.
+ */
+function onUi(state: RewriterState, call: () => void): void {
+	if (state.closed) {
+		return;
+	}
+	try {
+		call();
+	} catch (error) {
+		console.error("[prompt-rewriter] UI update failed:", error);
+	}
+}
+
 /** Run one rewrite with a transient footer line as its progress indicator. */
 async function runWithStatus(
 	state: RewriterState,
 	ctx: ExtensionContext,
 	text: string,
+	controller: AbortController,
 ): Promise<RewriteOutcome> {
-	const controller = new AbortController();
 	let stopListening: (() => void) | undefined;
 	if (ctx.mode === "tui") {
 		// Esc cancels the rewrite; every other key passes through untouched.
 		stopListening = ctx.ui.onTerminalInput((data) => {
-			if (data !== ESCAPE || controller.signal.aborted) return undefined;
+			if (controller.signal.aborted || !isEscapePress(data)) return undefined;
 			controller.abort();
 			return { consume: true };
 		});
@@ -802,36 +971,66 @@ async function runWithStatus(
 	try {
 		return await runRewrite(state, ctx, text, controller.signal);
 	} finally {
-		stopListening?.();
-		clearTransientStatus(ctx);
+		try {
+			stopListening?.();
+		} catch (error) {
+			console.error("[prompt-rewriter] failed to remove the Esc listener:", error);
+		}
+		onUi(state, () => clearTransientStatus(ctx));
 	}
 }
 
-const ESCAPE = "\x1b";
-
 interface RewriterState {
 	env: RewriteEnv;
+	/** Settings the user saved; only these are written back to the prefs file. */
+	stored: Partial<RewritePrefs> | undefined;
+	/** Saved settings over environment seeds over defaults. */
 	prefs: RewritePrefs | undefined;
 	last: LastOutcome | undefined;
-	/** True while a rewrite runs; a second /rewrite is refused, not queued. */
-	busy: boolean;
+	/** The running rewrite: a second /rewrite is refused, and shutdown cancels it. */
+	running: AbortController | undefined;
 	/** A newer rewrite command revokes the previous command's editor write. */
 	draftVersion: number;
+	/** The session shut down: its context is stale and nothing may touch the UI. */
+	closed: boolean;
 }
 
 function createState(env: RewriteEnv): RewriterState {
 	return {
 		env,
+		stored: undefined,
 		prefs: undefined,
 		last: undefined,
-		busy: false,
+		running: undefined,
 		draftVersion: 0,
+		closed: false,
 	};
 }
 
+function loadSettings(state: RewriterState): void {
+	state.stored = loadPrefs(PREFS_FILE, storedPrefs);
+	state.prefs = resolvePrefs(state.stored, state.env);
+}
+
 function currentPrefs(state: RewriterState): RewritePrefs {
-	state.prefs ??= loadPrefs(PREFS_FILE, (value) => resolvePrefs(value, state.env));
-	return state.prefs;
+	if (state.prefs === undefined) {
+		loadSettings(state);
+	}
+	return state.prefs as RewritePrefs;
+}
+
+/**
+ * Save one setting the user changed. Only saved settings are written, so an
+ * environment seed (PI_REWRITE_MODEL, PI_REWRITE_CONTEXT) is never frozen
+ * into the file by an unrelated change.
+ */
+async function saveSetting(state: RewriterState, change: Partial<RewritePrefs>): Promise<void> {
+	if (state.stored === undefined) {
+		loadSettings(state);
+	}
+	state.stored = { ...state.stored, ...change };
+	state.prefs = resolvePrefs(state.stored, state.env);
+	await savePrefs(PREFS_FILE, state.stored, "[prompt-rewriter]");
 }
 
 function clearTransientStatus(ctx: ExtensionContext): void {
@@ -871,12 +1070,7 @@ async function runRewrite(
 	state.last = {
 		kind: outcome.status,
 		original: text,
-		text:
-			outcome.status === "rewritten"
-				? outcome.text
-				: outcome.status === "unchanged"
-					? outcome.text
-					: undefined,
+		text: outcome.status === "rewritten" ? outcome.text : undefined,
 		reason: outcome.reason,
 		at: Date.now(),
 	};
@@ -894,26 +1088,49 @@ async function improveDraft(
 		return;
 	}
 	const draftVersion = ++state.draftVersion;
-	if (state.busy) {
+	if (state.running) {
 		// The draft would otherwise be lost: Pi already cleared the editor.
 		ctx.ui.setEditorText(text);
 		notify(ctx, "A rewrite is already running — your draft is back in the editor.", "warning");
 		return;
 	}
+	// Pi clears the editor before a command runs, so it is empty here unless
+	// this command waited in Pi's queue while an earlier /rewrite filled the
+	// editor, or the user typed meanwhile. That text is never replaced.
 	const editorBefore = ctx.ui.getEditorText();
-	state.busy = true;
+	const controller = new AbortController();
+	state.running = controller;
 	let outcome: RewriteOutcome;
 	try {
-		outcome = await runWithStatus(state, ctx, text);
+		outcome = await runWithStatus(state, ctx, text, controller);
 	} finally {
-		state.busy = false;
+		if (state.running === controller) state.running = undefined;
 	}
+	onUi(state, () => deliverDraft(state, ctx, text, outcome, draftVersion, editorBefore));
+}
+
+function deliverDraft(
+	state: RewriterState,
+	ctx: ExtensionContext,
+	text: string,
+	outcome: RewriteOutcome,
+	draftVersion: number,
+	editorBefore: string,
+): void {
 	// TUI typing is observable; RPC cannot read remote editor text, but a newer
 	// /rewrite still invalidates this write even when getEditorText() is empty.
 	if (state.draftVersion !== draftVersion || ctx.ui.getEditorText() !== editorBefore) {
 		notify(
 			ctx,
 			"Your editor changed — kept it untouched. See /rewrite last for the result.",
+			"info",
+		);
+		return;
+	}
+	if (editorBefore.trim().length > 0) {
+		notify(
+			ctx,
+			"Your editor already has text — kept it untouched. See /rewrite last for this draft and its result.",
 			"info",
 		);
 		return;
@@ -1036,25 +1253,23 @@ async function showRewriteMenu(state: RewriterState, ctx: ExtensionCommandContex
 					"open-model": () => ({ kind: "to", screen: "model" }),
 					"set-model": async ({ itemId, ctx: menuCtx }) => {
 						if (itemId === "session") {
-							state.prefs = { ...currentPrefs(state), model: null };
-							await savePrefs(PREFS_FILE, state.prefs, "[prompt-rewriter]");
+							await saveSetting(state, { model: null });
 							notify(menuCtx, "Rewrite model reset to the session model.", "info");
 							return { kind: "back" };
 						}
-						const ref = parseModelRef(itemId);
-						if (!ref) {
+						// Item ids are `${provider}/${id}` of an available model, kept whole:
+						// either part may contain a slash.
+						if (!parseModelRef(itemId)) {
 							notify(menuCtx, `Invalid model "${itemId}" — expected provider/model.`, "warning");
 							return { kind: "rejected" };
 						}
-						state.prefs = { ...currentPrefs(state), model: `${ref.provider}/${ref.modelId}` };
-						await savePrefs(PREFS_FILE, state.prefs, "[prompt-rewriter]");
+						await saveSetting(state, { model: itemId });
 						notify(menuCtx, `Rewrite model set to ${itemId}.`, "info");
 						return { kind: "back" };
 					},
 					"set-context": async ({ value, ctx: menuCtx }) => {
 						const next = value !== "Off";
-						state.prefs = { ...currentPrefs(state), context: next };
-						await savePrefs(PREFS_FILE, state.prefs, "[prompt-rewriter]");
+						await saveSetting(state, { context: next });
 						notify(menuCtx, `Rewrite context ${next ? "on" : "off"}.`, "info");
 						return { kind: "stay" };
 					},
@@ -1070,7 +1285,7 @@ async function showRewriteMenu(state: RewriterState, ctx: ExtensionCommandContex
 				models: menuCtx.modelRegistry.getAvailable().map((model) => ({
 					id: `${model.provider}/${model.id}`,
 					label: `${model.provider}/${model.id}`,
-					description: model.name,
+					description: model.label ?? model.name,
 				})),
 			}),
 		},
@@ -1081,11 +1296,16 @@ export default function promptRewriter(pi: ExtensionAPI): void {
 	const state = createState(readEnv(process.env));
 
 	pi.on("session_start", () => {
-		state.prefs = loadPrefs(PREFS_FILE, (value) => resolvePrefs(value, state.env));
+		state.closed = false;
+		loadSettings(state);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
+		// The rewrite's context dies with the session: cancel it, and keep its
+		// late result away from the UI.
+		state.running?.abort();
 		clearTransientStatus(ctx);
+		state.closed = true;
 	});
 
 	pi.registerCommand("rewrite", {
@@ -1114,8 +1334,7 @@ async function runRewriteCommand(
 		}
 		case "context": {
 			const next = parsed.value ?? !currentPrefs(state).context;
-			state.prefs = { ...currentPrefs(state), context: next };
-			await savePrefs(PREFS_FILE, state.prefs, "[prompt-rewriter]");
+			await saveSetting(state, { context: next });
 			notify(ctx, `Rewrite context ${next ? "on" : "off"}.`, "info");
 			return;
 		}
@@ -1125,23 +1344,17 @@ async function runRewriteCommand(
 				return;
 			}
 			if (parsed.value === "reset") {
-				state.prefs = { ...currentPrefs(state), model: null };
-				await savePrefs(PREFS_FILE, state.prefs, "[prompt-rewriter]");
+				await saveSetting(state, { model: null });
 				notify(ctx, "Rewrite model reset to the session model.", "info");
 				return;
 			}
-			const ref = parseModelRef(parsed.value);
-			if (!ref) {
-				notify(ctx, `Invalid model "${parsed.value}" — expected provider/model.`, "warning");
-				return;
-			}
-			const found = ctx.modelRegistry.find(ref.provider, ref.modelId);
+			// parseRewriteArgs only passes values shaped like provider/id.
+			const found = findModel(ctx, parsed.value);
 			if (!found) {
 				notify(ctx, `Model ${parsed.value} not found.`, "warning");
 				return;
 			}
-			state.prefs = { ...currentPrefs(state), model: `${ref.provider}/${ref.modelId}` };
-			await savePrefs(PREFS_FILE, state.prefs, "[prompt-rewriter]");
+			await saveSetting(state, { model: `${found.provider}/${found.id}` });
 			notify(ctx, `Rewrite model set to ${parsed.value}.`, "info");
 			return;
 		}

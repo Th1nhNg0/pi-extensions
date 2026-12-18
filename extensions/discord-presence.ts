@@ -36,14 +36,12 @@ import {
 import { menuSupported, showExtensionMenu } from "./shared/settings-menu.ts";
 import { SubagentTracker } from "./discord/subagent-tracker.ts";
 import {
-	createDiscordPresenceTransport,
 	isWslEnvironment,
-	NPIPERELAY_ENV,
 	resolveDiscordTransportMode,
 	TRANSPORT_ENV,
 	WslDiscordIpcTransport,
 } from "./discord/transport.ts";
-import type { DiscordPresenceTransport, DiscordTransportMode } from "./discord/transport.ts";
+import type { DiscordPresenceTransport } from "./discord/transport.ts";
 import {
 	ACTION_BADGE_COLORS,
 	ACTION_BADGE_URLS,
@@ -52,12 +50,11 @@ import {
 	formatPhase,
 	pickHighestPriorityAction,
 } from "./discord/actions.ts";
-import type { PresenceAction, PresencePhase } from "./discord/actions.ts";
+import type { PresenceAction } from "./discord/actions.ts";
 import {
 	formatDiscordModelLabel,
 	formatModelLabel,
 	isReasoningSupported,
-	truncateText,
 } from "./discord/model-labels.ts";
 import {
 	BUTTONS_ENV,
@@ -76,7 +73,6 @@ import {
 	normalizeContextUsage,
 } from "./discord/session-state.ts";
 import type {
-	ContextSnapshot,
 	PresenceState,
 	PresenceStateStore,
 	SessionRecord,
@@ -87,9 +83,9 @@ import {
 	DiscordPresenceManager,
 	PRIVACY_ENV,
 	defaultLogger,
+	type PresenceSettings,
 } from "./discord/publisher.ts";
-import { DEFAULT_STATE_PATH, FilePresenceStateStore } from "./discord/state-store.ts";
-import type { FilePresenceStateStoreOptions } from "./discord/state-store.ts";
+import { FilePresenceStateStore } from "./discord/state-store.ts";
 import {
 	collectUsageFromEntries,
 	extractUsage,
@@ -97,30 +93,16 @@ import {
 	formatTokenCount,
 	mergeUsageTotals,
 } from "./discord/session-usage.ts";
-import type { AggregateSummary, UsageDelta } from "./discord/session-usage.ts";
 
+// Re-exported for the tests, which import everything from this module.
 export {
 	SubagentTracker,
-	createDiscordPresenceTransport,
 	isWslEnvironment,
-	NPIPERELAY_ENV,
 	resolveDiscordTransportMode,
 	TRANSPORT_ENV,
 	WslDiscordIpcTransport,
 };
-export {
-	SUBAGENT_ASYNC_STARTED_EVENT,
-	SUBAGENT_ASYNC_COMPLETE_EVENT,
-	SUBAGENT_RPC_PROTOCOL_VERSION,
-	SUBAGENT_RPC_REQUEST_EVENT,
-	SUBAGENT_RPC_READY_EVENT,
-	SUBAGENT_RPC_REPLY_EVENT_PREFIX,
-} from "./discord/subagent-tracker.ts";
-export type {
-	SubagentTrackerEventBus,
-	SubagentTrackerOptions,
-} from "./discord/subagent-tracker.ts";
-export type { DiscordPresenceTransport, DiscordTransportMode };
+export type { DiscordPresenceTransport };
 export {
 	ACTION_BADGE_COLORS,
 	ACTION_BADGE_URLS,
@@ -129,18 +111,15 @@ export {
 	formatPhase,
 	pickHighestPriorityAction,
 };
-export type { PresenceAction, PresencePhase };
-export { formatDiscordModelLabel, formatModelLabel, isReasoningSupported, truncateText };
+export type { PresenceAction };
+export { formatDiscordModelLabel, formatModelLabel, isReasoningSupported };
 export {
 	BUTTONS_ENV,
-	DEFAULT_BUTTONS,
 	DEFAULT_CLIENT_ID,
 	DEFAULT_LARGE_IMAGE_KEY,
-	DEFAULT_LARGE_IMAGE_TEXT,
 	LARGE_IMAGE_ENV,
 	PRIVACY_MODES,
 	SMALL_IMAGES_ENV,
-	attachAssetsAndButtons,
 	buildAggregateActivity,
 	buildMultiSessionActivity,
 	buildSingleSessionActivity,
@@ -150,46 +129,24 @@ export {
 	formatSingleSessionDetails,
 	formatSingleSessionState,
 	isActivityEqual,
-	normalizePrivacyMode,
 	parsePrivacyMode,
 	summarizeModels,
 } from "./discord/activity.ts";
-export type {
-	ActivityBuildOptions,
-	PresenceActivity,
-	PresencePrivacyMode,
-} from "./discord/activity.ts";
 export {
-	CLIENT_ID_ENV,
 	DEFAULT_MIN_PUBLISH_INTERVAL_MS,
 	DiscordPresenceManager,
-	isRateLimitError,
 	isRegistryLockError,
-	MIN_INTERVAL_ENV,
 	PRESENCE_REASSERT_INTERVAL_MS,
 	PRIVACY_ENV,
 	RATE_LIMIT_BACKOFF_MS,
 } from "./discord/publisher.ts";
-export type { PresenceManagerOptions, PresenceStatus } from "./discord/publisher.ts";
-export {
-	DEFAULT_STATE_PATH,
-	FilePresenceStateStore,
-	emptyUsageTotals,
-	isSubagentRecord,
-	normalizeContextUsage,
-};
-export type {
-	ContextSnapshot,
-	FilePresenceStateStoreOptions,
-	PresenceState,
-	PresenceStateStore,
-	SessionRecord,
-	UsageTotals,
-};
+export { FilePresenceStateStore, emptyUsageTotals, isSubagentRecord, normalizeContextUsage };
+export type { PresenceState, PresenceStateStore, SessionRecord };
 export { collectUsageFromEntries, extractUsage, formatCost, formatTokenCount, mergeUsageTotals };
-export type { AggregateSummary, UsageDelta };
 
 export const SHOW_COST_ENV = "PI_DISCORD_SHOW_COST";
+/** How often idle usage (cache warming, other extensions' records) is recounted. */
+const USAGE_POLL_MS = 30_000;
 
 /** Detect whether the current process is running inside a subagent child run. */
 export function isSubagentEnvironment(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -266,6 +223,24 @@ export async function readPrefs(filePath = DEFAULT_PREFS_PATH): Promise<DiscordP
 	if (privacyMode) prefs.privacyMode = privacyMode;
 	else delete prefs.privacyMode;
 	return prefs;
+}
+
+/** Privacy mode from saved preferences, else the environment, else strict. */
+export function savedPrivacyMode(prefs: DiscordPresencePrefs): PresencePrivacyMode {
+	return prefs.privacyMode ?? parsePrivacyMode(process.env[PRIVACY_ENV]);
+}
+
+/** The shared settings as the publishing session must apply them. */
+export async function readPresenceSettings(
+	filePath = DEFAULT_PREFS_PATH,
+): Promise<PresenceSettings> {
+	const prefs = await readPrefs(filePath);
+	return {
+		enabled: prefs.enabled !== false,
+		privacyMode: savedPrivacyMode(prefs),
+		showCost: presenceSwitch(SHOW_COST_ENV, prefs.showCost),
+		enableButtons: presenceSwitch(BUTTONS_ENV, prefs.buttons),
+	};
 }
 
 export async function writePrefs(
@@ -352,7 +327,33 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 	let disabledReason: string | undefined;
 	let agentActive = false;
 	const activeTools = new Map<string, PresenceAction>();
-	let anonymousToolCounter = 0;
+	let usageSource: { getEntries(): readonly unknown[] } | undefined;
+	let usagePollTimer: ReturnType<typeof setInterval> | undefined;
+
+	/**
+	 * Recount this session's usage from its entries, as Pi's `/session` does.
+	 * `pending` is a message whose message_end is being handled: Pi appends it
+	 * to the session only after the extensions have seen the event.
+	 */
+	async function syncUsage(pending?: unknown): Promise<void> {
+		if (!manager || !usageSource) return;
+		let totals: UsageTotals;
+		try {
+			totals = collectUsageFromEntries(usageSource.getEntries());
+		} catch {
+			// The session was replaced; its shutdown handler stops this manager.
+			return;
+		}
+		const delta = pending === undefined ? undefined : extractUsage(pending);
+		if (delta) totals = mergeUsageTotals(totals, delta);
+		await manager.setUsage(totals);
+	}
+
+	function stopUsagePolling(): void {
+		if (usagePollTimer) clearInterval(usagePollTimer);
+		usagePollTimer = undefined;
+		usageSource = undefined;
+	}
 
 	type DiscordCmdCtx = Parameters<Parameters<typeof pi.registerCommand>[1]["handler"]>[1];
 
@@ -388,7 +389,8 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 			}
 			nextMode = parsed;
 		} else {
-			nextMode = cycleMode(manager?.getPrivacyMode() ?? "strict", PRIVACY_MODES);
+			// Cycle from the saved mode: a standby session's own copy can be stale.
+			nextMode = cycleMode(savedPrivacyMode(await readPrefs()), PRIVACY_MODES);
 		}
 
 		const prefs = await readPrefs();
@@ -440,14 +442,15 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 		const configuredClientId = process.env[CLIENT_ID_ENV];
 		const clientId = configuredClientId ?? DEFAULT_CLIENT_ID;
 		const isDefaultClient = clientId === DEFAULT_CLIENT_ID;
-		const privacy =
-			manager?.getPrivacyMode() ?? prefs.privacyMode ?? parsePrivacyMode(process.env[PRIVACY_ENV]);
+		const privacy = savedPrivacyMode(prefs);
 		const enabled = prefs.enabled !== false;
 		const showCost = presenceSwitch(SHOW_COST_ENV, prefs.showCost);
 		const transportMode = resolveDiscordTransportMode();
 		const buttons = presenceSwitch(BUTTONS_ENV, prefs.buttons);
 		const largeImage =
-			process.env[LARGE_IMAGE_ENV] ?? prefs.largeImage ?? (isDefaultClient ? "pi" : "(none)");
+			process.env[LARGE_IMAGE_ENV] ??
+			prefs.largeImage ??
+			(isDefaultClient ? "Pi app icon (default)" : "(none)");
 		const smallImages =
 			process.env[SMALL_IMAGES_ENV] ??
 			prefs.smallImages ??
@@ -551,7 +554,7 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 									id: "privacy",
 									label: "Privacy mode",
 									description:
-										"Strict hides project and usage details; project shows the project name.",
+										"Strict hides the project name; project shows it. Model, activity and usage show in both.",
 									currentValue: state.privacy === "strict" ? "Strict" : "Project",
 									values: ["Strict", "Project"],
 									action: "set-privacy",
@@ -616,10 +619,7 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 					const enabled = prefs.enabled !== false;
 					return {
 						enabled,
-						privacy:
-							manager?.getPrivacyMode() ??
-							prefs.privacyMode ??
-							parsePrivacyMode(process.env[PRIVACY_ENV]),
+						privacy: savedPrivacyMode(prefs),
 						showCost: presenceSwitch(SHOW_COST_ENV, prefs.showCost),
 						buttons: presenceSwitch(BUTTONS_ENV, prefs.buttons),
 						status: manager?.getStatusText() ?? disabledReason ?? (enabled ? "ready" : "disabled"),
@@ -666,7 +666,7 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 								{
 									heading: "Settings",
 									lines: [
-										`privacy: ${manager?.getPrivacyMode() ?? "strict"}`,
+										`privacy: ${savedPrivacyMode(helpPrefs)}`,
 										`enabled: ${helpPrefs.enabled === false ? "no" : "yes"}`,
 										`cost: ${presenceSwitch(SHOW_COST_ENV, helpPrefs.showCost) ? "shown" : "hidden"}`,
 										`buttons: ${presenceSwitch(BUTTONS_ENV, helpPrefs.buttons) ? "enabled" : "disabled"}`,
@@ -697,15 +697,9 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 			disabledReason = "disabled: subagent session";
 			return;
 		}
+		// Pi builds this extension afresh for every session, so nothing from an
+		// earlier session is left to clean up here.
 		const sessionStartedAt = Date.now();
-		subagentTracker?.dispose();
-		subagentTracker = undefined;
-		if (manager) await manager.stop();
-		manager = undefined;
-		disabledReason = undefined;
-		agentActive = false;
-		activeTools.clear();
-		anonymousToolCounter = 0;
 
 		const prefs = await readPrefs();
 		if (prefs.enabled === false) {
@@ -729,10 +723,11 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 			});
 			return { stdout: result.stdout, code: result.code };
 		});
-		const initialUsage = collectUsageFromEntries(ctx.sessionManager.getBranch());
+		usageSource = ctx.sessionManager;
+		const initialUsage = collectUsageFromEntries(ctx.sessionManager.getEntries());
 		const initialContext = normalizeContextUsage(ctx.getContextUsage());
 
-		const privacyMode = prefs.privacyMode ?? parsePrivacyMode(process.env[PRIVACY_ENV]);
+		const privacyMode = savedPrivacyMode(prefs);
 		const showCost = presenceSwitch(SHOW_COST_ENV, prefs.showCost);
 		const enableButtons = presenceSwitch(BUTTONS_ENV, prefs.buttons);
 
@@ -751,14 +746,17 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 			initialUsage,
 			initialContext,
 			privacyMode,
-			readPrivacyMode: async () =>
-				(await readPrefs()).privacyMode ?? parsePrivacyMode(process.env[PRIVACY_ENV]),
+			readSettings: () => readPresenceSettings(),
 			showCost,
 			enableButtons,
 			largeImageKey: process.env[LARGE_IMAGE_ENV] ?? prefs.largeImage,
 			smallImageKey: process.env[SMALL_IMAGES_ENV] ?? prefs.smallImages,
 		});
 		void manager.start();
+		// Usage that arrives without an event (idle cache warming, other
+		// extensions' pi.appendUsage) is picked up by a slow recount.
+		usagePollTimer = setInterval(() => void syncUsage(), USAGE_POLL_MS);
+		usagePollTimer.unref?.();
 
 		const sessionManagerId =
 			ctx.sessionManager?.getSessionFile?.() ??
@@ -792,21 +790,19 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 	});
 
 	pi.on("message_end", async (event) => {
-		const delta = extractUsage(event.message);
-		if (delta) await manager?.recordUsage(delta);
+		await syncUsage(event.message);
 	});
 
-	pi.on("session_compact", async (event) => {
-		const delta = extractUsage(event.compactionEntry);
-		if (delta) await manager?.recordUsage(delta);
+	pi.on("session_compact", async () => {
+		await syncUsage();
 	});
 
-	pi.on("session_tree", async (event) => {
-		const delta = extractUsage(event.summaryEntry);
-		if (delta) await manager?.recordUsage(delta);
+	pi.on("session_tree", async () => {
+		await syncUsage();
 	});
 
 	pi.on("turn_end", async (_event, ctx) => {
+		await syncUsage();
 		await manager?.setContextUsage(normalizeContextUsage(ctx.getContextUsage()));
 	});
 
@@ -817,24 +813,15 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 	});
 
 	pi.on("tool_execution_start", async (event) => {
-		const callId = event?.toolCallId ?? `anon-${++anonymousToolCounter}`;
-		subagentTracker?.onToolExecutionStart(callId, event?.toolName);
-		const action = classifyToolAction(event?.toolName);
-		activeTools.set(callId, action);
+		subagentTracker?.onToolExecutionStart(event.toolCallId, event.toolName);
+		activeTools.set(event.toolCallId, classifyToolAction(event.toolName));
 		const currentAction = pickHighestPriorityAction(activeTools.values());
 		await manager?.setPhase("tools", currentAction);
 	});
 
 	pi.on("tool_execution_end", async (event) => {
-		if (event?.toolCallId && activeTools.has(event.toolCallId)) {
+		if (activeTools.delete(event.toolCallId)) {
 			subagentTracker?.onToolExecutionEnd(event.toolCallId);
-			activeTools.delete(event.toolCallId);
-		} else if (activeTools.size > 0) {
-			const firstKey = activeTools.keys().next().value;
-			if (firstKey !== undefined) {
-				subagentTracker?.onToolExecutionEnd(firstKey);
-				activeTools.delete(firstKey);
-			}
 		}
 
 		if (activeTools.size > 0) {
@@ -851,17 +838,18 @@ export default function registerDiscordPresenceExtension(pi: ExtensionAPI): void
 		agentActive = false;
 		activeTools.clear();
 		subagentTracker?.queryRpcStatus();
+		await syncUsage();
 		await manager?.setPhase("idle", "idle");
 		await manager?.setContextUsage(normalizeContextUsage(ctx.getContextUsage()));
 	});
 
 	pi.on("session_shutdown", async () => {
+		stopUsagePolling();
 		subagentTracker?.dispose();
 		subagentTracker = undefined;
 		await manager?.stop();
 		manager = undefined;
 		agentActive = false;
 		activeTools.clear();
-		anonymousToolCounter = 0;
 	});
 }

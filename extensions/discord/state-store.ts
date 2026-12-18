@@ -75,7 +75,8 @@ function parseUsage(value: unknown): UsageTotals | undefined {
 		cacheWrite,
 		total,
 		cost,
-		costComplete: record.costComplete !== false && cost !== undefined,
+		// A session with no usage yet has no cost to report; that is not incomplete.
+		costComplete: record.costComplete !== false && (cost !== undefined || total === 0),
 	};
 }
 
@@ -295,8 +296,10 @@ async function withFileLock<T>(
 			} catch {
 				// A concurrent owner may have released the lock.
 			}
-			if (shouldBreak) {
-				await reclaimFileLock(lockPath, await readLockOwner(markerPath));
+			// Retry at once after reclaiming a stale lock. A reclaim that fails (for
+			// example a lock directory this user cannot rename) must still honour
+			// the deadline, or the loop would spin forever.
+			if (shouldBreak && (await reclaimFileLock(lockPath, await readLockOwner(markerPath)))) {
 				continue;
 			}
 			if (Date.now() >= deadline) throw new Error("presence state lock timeout");

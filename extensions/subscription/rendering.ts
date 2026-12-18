@@ -100,16 +100,7 @@ export function detailBar(percent: number): string {
 }
 
 /** Preferred window order for the detailed readout; unknown keys sort alphabetically after. */
-const DETAIL_WINDOW_ORDER = [
-	"5h",
-	"rolling",
-	"daily",
-	"weekly",
-	"weekly-opus",
-	"weekly-sonnet",
-	"monthly",
-	"extra",
-] as const;
+const DETAIL_WINDOW_ORDER = ["5h", "rolling", "daily", "weekly", "monthly"] as const;
 
 function detailWindowOrder(key: string): number {
 	const idx = (DETAIL_WINDOW_ORDER as readonly string[]).indexOf(key);

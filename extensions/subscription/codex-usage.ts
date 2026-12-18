@@ -1,17 +1,12 @@
 /** Codex subscription API response contracts, normalization, and the provider config. */
-import {
-	MissingCredentialError,
-	USAGE_CREDENTIAL_ENV,
-	envValue,
-	readStoredCredential,
-} from "./credentials.ts";
+import { CODEX_TOKEN_ENV, envValue, resolveUsageKey } from "./credentials.ts";
 import { fetchJson } from "./http.ts";
 import type { PolledProviderCfg } from "./provider-config.ts";
 import { joinParts, labeledWindow } from "./rendering.ts";
 import { normalizePercent, normalizeUsageData } from "./usage-cache.ts";
 import type { UsageData } from "./usage-cache.ts";
 
-export interface RateLimitWindowSnapshot {
+interface RateLimitWindowSnapshot {
 	used_percent?: number;
 	limit_window_seconds?: number;
 	reset_after_seconds?: number;
@@ -92,19 +87,47 @@ const CODEX_WINDOW_LABELS: Record<string, string> = {
 const CODEX_BROWSER_USER_AGENT =
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
+/** JWT claim that carries the ChatGPT account (workspace) id, as Pi's Codex provider reads it. */
+const CODEX_AUTH_CLAIM = "https://api.openai.com/auth";
+
+/**
+ * The `chatgpt_account_id` claim of a Codex access token, or undefined when
+ * the token is not a JWT carrying one. Pi's Codex provider sends it as the
+ * `chatgpt-account-id` header so a login with several workspaces is billed
+ * (and here, metered) against the right one.
+ */
+export function codexAccountId(token: string): string | undefined {
+	const payload = token.split(".")[1];
+	if (!payload || token.split(".").length !== 3) return undefined;
+	try {
+		const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as unknown;
+		const auth =
+			claims && typeof claims === "object"
+				? (claims as Record<string, unknown>)[CODEX_AUTH_CLAIM]
+				: undefined;
+		const id =
+			auth && typeof auth === "object"
+				? (auth as Record<string, unknown>).chatgpt_account_id
+				: undefined;
+		return typeof id === "string" && id.trim() ? id.trim() : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export const codexCfg: PolledProviderCfg = {
 	id: "openai-codex",
-	async fetchUsage(signal?: AbortSignal) {
-		const fromEnv = envValue(USAGE_CREDENTIAL_ENV["openai-codex"]);
-		const cred = fromEnv ? undefined : readStoredCredential("openai-codex");
-		const access = fromEnv ?? (cred?.type === "oauth" ? cred.access : undefined);
-		if (!access) throw new MissingCredentialError("no OAuth token for openai-codex");
-
+	async fetchUsage(signal, credentials) {
+		// Pi refreshes the OAuth token when it is about to expire; the extra
+		// token variables only apply when Pi has no Codex login.
+		const access = await resolveUsageKey(credentials, "openai-codex", CODEX_TOKEN_ENV);
+		const accountId = codexAccountId(access);
 		const json = await fetchJson<CodexUsageResponse>(
 			"https://chatgpt.com/backend-api/codex/usage",
 			{
 				headers: {
 					Authorization: `Bearer ${access}`,
+					...(accountId ? { "chatgpt-account-id": accountId } : {}),
 					// Cloudflare rejects non-browser agents; override when this one goes stale.
 					"User-Agent": envValue(["CODEX_USER_AGENT"]) ?? CODEX_BROWSER_USER_AGENT,
 					Accept: "application/json",

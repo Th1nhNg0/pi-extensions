@@ -6,6 +6,7 @@ import type {
 	ExtensionContext,
 	ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
+import { HttpStatusError } from "../extensions/subscription/http.ts";
 import subscriptionUsage, {
 	codexCfg,
 	deepseekCfg,
@@ -14,6 +15,40 @@ import subscriptionUsage, {
 	resolveRefreshTargets,
 	usageProviderCfgs,
 } from "../extensions/subscription-usage.ts";
+
+/**
+ * Stored logins for the fake Pi registry below, keyed by provider like Pi's
+ * auth.json. `usageCredentials` swaps it per test; tests mutate it in place to
+ * log in or out mid-test.
+ */
+let storedAuth: Record<string, unknown> = {};
+
+/** Pi's own env variables per provider (the fake mirrors pi-ai's `envApiKeyAuth`). */
+const PI_ENV: Record<string, string> = {
+	"opencode-go": "OPENCODE_API_KEY",
+	deepseek: "DEEPSEEK_API_KEY",
+	openai: "OPENAI_API_KEY",
+};
+
+/** The registry slice the extension reads: a stored login wins over the environment. */
+const fakeRegistry = {
+	async getProviderAuth(provider: string) {
+		const stored = storedAuth[provider] as { type?: string; key?: string; access?: string };
+		if (stored) {
+			const apiKey = stored.type === "oauth" ? stored.access : stored.key;
+			return apiKey ? { auth: { apiKey } } : undefined;
+		}
+		const fromEnv = PI_ENV[provider] ? process.env[PI_ENV[provider]] : undefined;
+		return fromEnv ? { auth: { apiKey: fromEnv } } : undefined;
+	},
+	getProviderAuthStatus(provider: string) {
+		const fromEnv = PI_ENV[provider] ? process.env[PI_ENV[provider]] : undefined;
+		return { configured: provider in storedAuth || Boolean(fromEnv) };
+	},
+	isUsingOAuth({ provider }: { provider: string }) {
+		return (storedAuth[provider] as { type?: string } | undefined)?.type === "oauth";
+	},
+};
 
 async function flush() {
 	// Drain the scheduler's async cache/read/write continuations without real timers.
@@ -45,7 +80,8 @@ function harness(t: TestContext, mode = "bars") {
 		})),
 		"openai-codex": fetch,
 		deepseek: t.mock.method(deepseekCfg, "fetchUsage", async () => ({
-			windows: { "deepseek-5h": 3 },
+			windows: {},
+			balance: { currency: "USD", total: 12.34 },
 		})),
 	};
 	const events = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
@@ -56,6 +92,7 @@ function harness(t: TestContext, mode = "bars") {
 	const statuses = new Map<string, string | undefined>();
 	const ctx = {
 		model: { provider: "openai-codex", id: "gpt-5" },
+		modelRegistry: fakeRegistry,
 		ui: {
 			theme: { fg: (_color: string, text: string) => text },
 			setStatus: (key: string, text: string | undefined) => statuses.set(key, text),
@@ -109,32 +146,25 @@ function usageCredentials(t: TestContext, auth: Record<string, unknown> = {}) {
 			else process.env[name] = value;
 		});
 	}
-	t.mock.method(fs, "readFileSync", () => JSON.stringify(auth));
+	storedAuth = auth;
+	t.after(() => {
+		storedAuth = {};
+	});
 }
 
-test("OpenAI credential detection rejects API keys, legacy aliases, and empty access tokens", async (t) => {
+test("OpenAI credential detection rejects API keys and Codex token variables", async (t) => {
 	const { hasUsageCredential } = await import("../extensions/subscription/credentials.ts");
 	const auth: Record<string, unknown> = {};
 	usageCredentials(t, auth);
 	process.env.OPENAI_API_KEY = "api-key";
-	process.env.CHATGPT_ACCESS_TOKEN = "legacy-token";
+	process.env.CHATGPT_ACCESS_TOKEN = "codex-alias-token";
 	process.env.OPENAI_CODEX_TOKEN = "codex-token";
-	assert.equal(hasUsageCredential("openai"), false);
-	assert.equal(hasUsageCredential("openai-codex"), true);
-	for (const credential of [
-		{ type: "api_key", key: "api-key" },
-		{ type: "oauth", access: "" },
-		{ type: "oauth", access: "   " },
-		{ type: "oauth", access: 42 },
-		{ type: "oauth", refresh: "refresh-only" },
-	]) {
-		auth.openai = credential;
-		usageCredentials(t, auth);
-		assert.equal(hasUsageCredential("openai"), false);
-	}
+	assert.equal(hasUsageCredential(fakeRegistry, "openai"), false);
+	assert.equal(hasUsageCredential(fakeRegistry, "openai-codex"), true);
+	auth.openai = { type: "api_key", key: "api-key" };
+	assert.equal(hasUsageCredential(fakeRegistry, "openai"), false);
 	auth.openai = { type: "oauth", access: "direct-token", scopes: ["chatgpt.tokens.use.direct"] };
-	usageCredentials(t, auth);
-	assert.equal(hasUsageCredential("openai"), true);
+	assert.equal(hasUsageCredential(fakeRegistry, "openai"), true);
 });
 
 test("OpenAI ChatGPT OAuth provides details without a footer, quota polling, or cache writes", async (t) => {
@@ -171,7 +201,7 @@ test("OpenAI ChatGPT OAuth provides details without a footer, quota polling, or 
 	for (const mocked of Object.values(h.providerFetches)) assert.equal(mocked.mock.callCount(), 0);
 });
 
-test("OpenAI API keys and legacy Codex credentials never count as new ChatGPT OAuth", async (t) => {
+test("OpenAI API keys and Codex credentials never count as ChatGPT OAuth", async (t) => {
 	const h = harness(t);
 	usageCredentials(t, {
 		openai: { type: "api_key", key: "api-key" },
@@ -209,7 +239,7 @@ test("OpenAI footer stays hidden through toggles, logout, model switches, and sh
 	assert.equal(h.unwatch.mock.callCount(), 1);
 	t.mock.timers.tick(60 * 60 * 1000);
 	await flush();
-	assert.equal(h.fetch.mock.callCount(), 1); // legacy polling was cancelled
+	assert.equal(h.fetch.mock.callCount(), 1); // Codex polling was cancelled
 	await h.commands.get("usage")!.handler("toggle off", h.ctx);
 	assert.equal(h.statuses.get("openai"), undefined);
 	await h.commands.get("usage")!.handler("", h.ctx);
@@ -253,7 +283,7 @@ test("bare usage hides logged-out providers, including stale cached data", async
 	t.mock.method(fs.promises, "readFile", async () =>
 		JSON.stringify({
 			deepseek: {
-				data: { windows: {}, balance: { amount: 99, currency: "USD" } },
+				data: { windows: {}, balance: { total: 99, currency: "USD" } },
 				fetchedAt: Date.now(),
 			},
 		}),
@@ -308,6 +338,80 @@ test("scheduled retries recover after failure while event pokes respect backoff"
 	await flush();
 	assert.equal(attempts, 3);
 	assert.match(h.statuses.get("openai-codex")!, /12%/);
+});
+
+for (const [label, error, retriesOnPoke] of [
+	["an auth rejection", () => new HttpStatusError(401), true],
+	["an outage", () => new HttpStatusError(503), false],
+] as const) {
+	test(`after ${label}, the next agent_settled ${retriesOnPoke ? "retries" : "waits for backoff"}`, async (t) => {
+		const h = harness(t);
+		let attempts = 0;
+		h.fetch.mock.mockImplementation(async () => {
+			attempts++;
+			throw error();
+		});
+		await h.event("session_start");
+		t.mock.timers.tick(20_000);
+		await flush();
+		t.mock.timers.tick(40_000);
+		await flush();
+		assert.equal(attempts, 3);
+		// The next scheduled retry is 80s out; a poke past the 60s cooldown comes first.
+		t.mock.timers.tick(61_000);
+		await h.event("agent_settled");
+		assert.equal(attempts, retriesOnPoke ? 4 : 3);
+	});
+}
+
+test("a fetch's own cache write does not trigger a disk resync", async (t) => {
+	const h = harness(t);
+	let written = "{}";
+	t.mock.method(fs.promises, "writeFile", async (_path: unknown, text: unknown) => {
+		written = String(text);
+	});
+	t.mock.method(fs.promises, "readFile", async () => written);
+	await h.event("session_start");
+	assert.match(h.statuses.get("openai-codex")!, /12%/);
+	// Same stamp, different data: a resync would render it, the fix ignores it.
+	const own = JSON.parse(written);
+	own["openai-codex"].data.windows["5h"] = 55;
+	written = JSON.stringify(own);
+	h.watchListener({ mtimeMs: 2 } as fs.Stats, { mtimeMs: 1 } as fs.Stats);
+	t.mock.timers.tick(100);
+	await flush();
+	assert.match(h.statuses.get("openai-codex")!, /12%/);
+});
+
+test("saving one provider keeps other processes' newer cache entries", async (t) => {
+	const { saveDiskCache } = await import("../extensions/subscription/usage-cache.ts");
+	t.mock.method(fs.promises, "mkdir", async () => undefined);
+	t.mock.method(fs.promises, "rename", async () => {});
+	t.mock.method(fs.promises, "unlink", async () => {});
+	let written = "";
+	t.mock.method(fs.promises, "writeFile", async (_path: unknown, text: unknown) => {
+		written = String(text);
+	});
+	// Another process wrote opencode-go after this one last read the file.
+	t.mock.method(fs.promises, "readFile", async () =>
+		JSON.stringify({ "opencode-go": { data: { windows: { rolling: 40 } }, fetchedAt: 2_000 } }),
+	);
+	await saveDiskCache("deepseek", { windows: {}, balance: { currency: "USD", total: 5 } }, 3_000);
+	let saved = JSON.parse(written);
+	assert.equal(saved["opencode-go"].fetchedAt, 2_000);
+	assert.equal(saved.deepseek.fetchedAt, 3_000);
+	// A failed read (half-written file) keeps the entries known so far instead of dropping them.
+	t.mock.method(fs.promises, "readFile", async () => '{"opencode-go": {');
+	await saveDiskCache("openai-codex", { windows: { "5h": 1 } }, 4_000);
+	saved = JSON.parse(written);
+	assert.deepEqual(Object.keys(saved).sort(), ["deepseek", "openai-codex", "opencode-go"]);
+	// An older record on disk never replaces a newer one this process already wrote.
+	t.mock.method(fs.promises, "readFile", async () =>
+		JSON.stringify({ "openai-codex": { data: { windows: { "5h": 90 } }, fetchedAt: 1_000 } }),
+	);
+	await saveDiskCache("deepseek", { windows: {}, balance: { currency: "USD", total: 6 } }, 5_000);
+	saved = JSON.parse(written);
+	assert.equal(saved["openai-codex"].fetchedAt, 4_000);
 });
 
 test("manual refresh while hidden does not fetch, render, or start polling", async (t) => {
@@ -512,7 +616,7 @@ test("a provider without credentials is reported as skipped, not failed", async 
 	const h = harness(t);
 	await h.event("session_start");
 	h.providerFetches.deepseek.mock.mockImplementation(async () => {
-		throw new MissingCredentialError("no API key (DEEPSEEK_API_KEY or auth.json)");
+		throw new MissingCredentialError("no credential for deepseek");
 	});
 	const notices: string[] = [];
 	(h.ctx.ui as unknown as { notify: (msg: string) => void }).notify = (msg: string) =>

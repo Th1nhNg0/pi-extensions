@@ -1,28 +1,54 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CoreFailure, DeferredCores } from "./deferred-extension.ts";
 
-type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown;
-
+/**
+ * Pi builds a fresh runtime, and calls this factory again, for every session
+ * (start, /new, /resume, fork, /reload), and session_start fires once per
+ * runtime, so the cores load once per factory call with nothing to cache.
+ */
 export default function registerStartupEntries(pi: ExtensionAPI): void {
-	let coreLoad: Promise<EventHandler[]> | undefined;
 	pi.on("session_start", async (event, ctx) => {
-		coreLoad ??= import("./deferred-extension.ts").then(({ registerDeferredCores }) =>
-			registerDeferredCores(pi),
-		);
-		let handlers: EventHandler[];
+		let loaded: DeferredCores;
 		try {
-			handlers = await coreLoad;
+			const { registerDeferredCores } = await import("./deferred-extension.ts");
+			loaded = await registerDeferredCores(pi);
 		} catch (error) {
-			// Do not cache a failed load: the next session_start retries it.
-			coreLoad = undefined;
-			console.error("[startup-entry] failed to load extensions:", error);
+			report(ctx, "[pi-extensions] failed to load extensions", error);
 			return;
 		}
-		for (const handler of handlers) {
+		for (const failure of loaded.failures) reportFailure(ctx, failure);
+		for (const { name, handler } of loaded.sessionStarts) {
 			try {
 				await handler(event, ctx);
 			} catch (error) {
-				console.error("[startup-entry] session_start handler failed:", error);
+				report(ctx, `[pi-extensions] ${name} failed on session start`, error);
 			}
 		}
 	});
+}
+
+function reportFailure(ctx: ExtensionContext, failure: CoreFailure): void {
+	const verb = failure.stage === "load" ? "load" : "start";
+	report(ctx, `[pi-extensions] ${failure.name} failed to ${verb}`, failure.error);
+}
+
+/**
+ * Pi does not capture stderr, so a raw console write lands over the TUI; show
+ * the error where the user sees it and keep stderr for headless modes.
+ */
+export function report(
+	ctx: Pick<ExtensionContext, "hasUI" | "ui">,
+	message: string,
+	error: unknown,
+): void {
+	const detail = error instanceof Error ? error.message : String(error);
+	if (ctx.hasUI) {
+		try {
+			ctx.ui.notify(`${message}: ${detail}`, "error");
+			return;
+		} catch {
+			// Fall through to stderr when the UI is gone.
+		}
+	}
+	console.error(`${message}:`, error);
 }
